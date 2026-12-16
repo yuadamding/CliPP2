@@ -9,7 +9,6 @@ import numpy as np
 
 from ..config import DEFAULT_MISSING_COUNTS, validate_missing_counts
 from . import TumorTxtError, _finite_float, _identifier, _safe_tumor_id
-from .cn_states import parse_segment_cn_states
 from .data import PURITY_MEAN_ATOL, TumorData
 
 TUMOR_TXT_SCHEMA = "clipp2.tumor.long.v1"
@@ -69,6 +68,8 @@ def _read_text_table(path, *, columns=SCHEMA_COLUMNS, canonical=True, allow_empt
                 if not values or len(set(values)) != len(values) or any(not v or v != v.strip() for v in values):
                     raise TumorTxtError(f"{path}:{number}: invalid, blank or duplicate header columns.")
                 header = values
+                if "segment_cn_states" in header:
+                    raise TumorTxtError(f"{path}: segment_cn_states is retired; supply one CN state per segment.")
                 missing = sorted(set(columns).difference(header))
                 if missing:
                     raise TumorTxtError(f"{path} is missing required columns: {missing}.")
@@ -97,6 +98,13 @@ def _nonnegative_integer(value, *, name):
 def _check_normal_cn(row, context):
     if "normal_cn" in row and _finite_float(row["normal_cn"], name=f"{context} normal_cn") != 2:
         raise TumorTxtError(f"{context} normal_cn is fixed at 2.")
+
+
+def _check_single_state(row, context):
+    _identifier(row["cn_state_id"], name=f"{context} cn_state_id")
+    if _finite_float(row["cn_state_fraction"], name=f"{context} cn_state_fraction") != 1.:
+        raise TumorTxtError(f"{context} requires one CN state with cn_state_fraction=1; "
+                            "mixed and zero-fraction states are not supported.")
 
 
 def _purity(value, context):
@@ -129,17 +137,12 @@ def _normalize_row(row, *, row_number):
     alt, ref, observed, excluded = _read_counts(row, context, _nonnegative_integer)
     purity = _purity(row["purity"], context)
     _check_normal_cn(row, context)
-    if _finite_float(row["cn_state_fraction"], name=f"{context} cn_state_fraction") != 1.:
-        raise TumorTxtError(f"{context} requires one single-state CN observation with cn_state_fraction=1.")
+    _check_single_state(row, context)
     allele_a, allele_b = (_nonnegative_integer(row[key], name=f"{context} {key}")
                           for key in ("allele_a_cn", "allele_b_cn"))
     if allele_a < 1 or allele_a >= 2**63 or allele_a < allele_b:
         raise TumorTxtError(f"{context} requires representable integer 1 <= allele_a_cn < 2**63 and allele_a_cn >= allele_b_cn.")
     segment_id = _identifier(row["segment_id"], name=f"{context} segment_id")
-    _identifier(row["cn_state_id"], name=f"{context} cn_state_id")
-    state = parse_segment_cn_states(row.get("segment_cn_states"), sample_id=sample_id, segment_id=segment_id)
-    if state is not None and state != (allele_a, allele_b):
-        raise TumorTxtError(f"{context} segment_cn_states active CN disagrees with the supplied CN pair.")
     return dict(mutation_id=mutation_id, sample_id=sample_id, alt_count=alt, ref_count=ref,
                 count_observed=observed, input_excluded=excluded, mapping_genuine=_flag(row, "mapping_genuine", "_mapping_genuine"),
                 purity=purity, segment_id=segment_id, allele_a_cn=allele_a, allele_b_cn=allele_b)

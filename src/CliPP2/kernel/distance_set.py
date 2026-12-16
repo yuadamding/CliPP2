@@ -21,16 +21,12 @@ class DistanceConvergenceError(RuntimeError):
     """A numerical start failed before completing the common schedule."""
 
 
-@dataclass(frozen=True, slots=True)
-class _Settings:
-    inner_steps: int = 42
-    outer_steps: int = 28
-    sweeps: int = 100
-    tolerance: float = 1e-12
-    exponents: tuple = tuple(range(-2, 6))
-
-
-_SETTINGS = _Settings()
+# On [0, 1], each bisection moves the midpoint by an exact power of two.
+_MIDPOINT_STEPS = tuple(.25 * .5**i for i in range(42))
+_OUTER_STEPS = 28
+_SWEEPS = 100
+_TOLERANCE = 1e-12
+_EXPONENTS = range(-2, 6)
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,7 +50,7 @@ def full_centers(free):
 
 def penalty_schedule(model):
     scale = np.median((model.depth * model.scaling)[model.observed])
-    levels = tuple(float(scale * 4.**j) for j in _SETTINGS.exponents)
+    levels = tuple(float(scale * 4.**j) for j in _EXPONENTS)
     if not np.isfinite(levels).all() or min(levels) <= 0:
         raise ValueError("Continuation needs a finite positive effective depth scale")
     return levels
@@ -100,7 +96,7 @@ def assign_occupied(cost, incumbent=None):
             raise ValueError("Incumbent must occupy all labels")
         index = np.arange(n)
         old = cost[index, incumbent].sum()
-        if np.isfinite(old) and old - cost[index, labels].sum() <= _SETTINGS.tolerance * max(1., old):
+        if np.isfinite(old) and old - cost[index, labels].sum() <= _TOLERANCE * max(1., old):
             return incumbent
     return labels
 
@@ -114,14 +110,12 @@ def _latent(a, f, s, target, penalty):
     interior = ~(lower | upper)
     if interior.any():
         a, f, s, target = (v[interior] for v in (a, f, s, target))
-        lo, hi = np.zeros_like(a), np.ones_like(a)
+        mid = np.full(a.shape, .5)
         sd = s * (a + f)
-        for _ in range(_SETTINGS.inner_steps):
-            mid = .5 * (lo + hi)
+        for step in _MIDPOINT_STEPS:
             negative = sd * mid - a + penalty * (mid - target) * mid * (1. - s * mid) < 0.
-            lo = np.where(negative, mid, lo)
-            hi = np.where(negative, hi, mid)
-        x[interior] = .5 * (lo + hi)
+            mid += np.where(negative, step, -step)
+        x[interior] = mid
     return x
 
 
@@ -172,7 +166,7 @@ def solve_continuous_block(model, labels, k, penalty):
     a, f, s = model.alt[i, r], model.ref[i, r], model.scaling[i, r]
     size = len(counts)
     lo, hi = np.zeros(size), np.ones(size)
-    for _ in range(_SETTINGS.outer_steps):
+    for _ in range(_OUTER_STEPS):
         t = .5 * (lo + hi)
         latent = _latent(a, f, s, t[group], penalty)
         score = np.bincount(group, weights=t[group] - latent, minlength=size)
@@ -215,8 +209,8 @@ def fit_distance_set(model, initial_centers, levels=None, *, seen=None):
     cost = squared_distances(model, model.pilots, initial_centers)
     labels = assign_occupied(cost)
     if seen is not None:
-        # Only identical labels are redundant: permutations can affect ties.
-        key = labels.tobytes()
+        # Ties depend on label order; identical labels can diverge across schedules.
+        key = levels, labels.tobytes()
         if key in seen:
             return None
         seen.add(key)
@@ -227,7 +221,7 @@ def fit_distance_set(model, initial_centers, levels=None, *, seen=None):
     rows = np.arange(model.n)
     for level, penalty in enumerate(levels, 1):
         previous = None
-        for sweep in range(1, _SETTINGS.sweeps + 1):
+        for sweep in range(1, _SWEEPS + 1):
             x, centers, residuals = solve_continuous_block(model, labels, k, penalty)
             p = model.scaling[mask] * x[mask]
             nll = -float((xlogy(model.alt[mask], p) + xlog1py(model.ref[mask], -p)).sum())
@@ -235,7 +229,7 @@ def fit_distance_set(model, initial_centers, levels=None, *, seen=None):
             objective = nll + .5 * penalty * float(cost[rows, labels].sum())
             if not np.isfinite(objective):
                 raise DistanceConvergenceError("Nonfinite distance-to-set objective")
-            if previous is not None and objective > previous + _SETTINGS.tolerance * max(1., previous):
+            if previous is not None and objective > previous + _TOLERANCE * max(1., previous):
                 raise DistanceConvergenceError("Distance-to-set objective increased within a level")
             updated = assign_occupied(cost, labels)
             if level == len(levels) and np.array_equal(updated, labels):

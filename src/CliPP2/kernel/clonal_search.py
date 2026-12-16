@@ -27,17 +27,17 @@ def score_order(model, partition, **options):
         if not np.isfinite(-2. * ll):
             raise MixtureConvergenceError("Nonfinite all-clonal BIC")
         return OrderScore(1, ll, 0, -2. * ll, 1.)
-    return fit_order_score(model, partition.free_centers.copy(), partition.counts / model.n, **options)
+    return fit_order_score(model, partition.free_centers, partition.counts / model.n, **options)
 
 
-def _pilot_centers(model, k):
-    """Independent likelihood seed: farthest first, starting at the clonal center."""
+def _pilot_centers(model, k, weight=1.):
+    """Farthest first from the clonal center, over observed coordinates."""
     free = np.empty((k - 1, model.r))
     nearest = np.full(model.n, np.inf)
     center = np.ones(model.r)
     for j in range(k - 1):
         delta = np.where(model.observed, model.pilots - center, 0.)
-        np.minimum(nearest, np.sum(delta**2, axis=1), out=nearest)
+        np.minimum(nearest, np.sum(weight * delta**2, axis=1), out=nearest)
         i = nearest.argmax()
         free[j] = center = np.where(model.observed[i], model.pilots[i], model.pooled_pilots)
         nearest[i] = -np.inf
@@ -119,17 +119,16 @@ class _PilotGeometry:
             yield _interior(selected), _interior(group_centers)
 
 
-def _starts(previous, current):
-    seen = set()
+def _starts(model, k, previous, current, levels):
     for mode, pair in (("prepend", previous), ("replace", current)):
         for family, free in zip(("farthest", "split"), pair):
             if mode == "replace":
                 nearest = np.argmin(np.sum((free - 1.)**2, axis=1))
                 free = np.delete(free, nearest, axis=0)
-            key = tuple(sorted(map(tuple, free)))
-            if key not in seen:
-                seen.add(key)
-                yield f"{mode}_{family}", full_centers(free)
+            yield f"{mode}_{family}", full_centers(free), levels
+    # Depth influences this seed only, not the distance objective or BIC pilot.
+    pilot = _pilot_centers(model, k, model.depth * model.scaling)
+    yield "terminal_weighted", full_centers(pilot), levels[-1:]
 
 
 def _canonical_labels(labels, k):
@@ -141,7 +140,7 @@ def _canonical_labels(labels, k):
     return inverse[labels]
 
 
-def _partitions(model, k, starts, levels, details):
+def _partitions(model, k, starts, details):
     if k == 1:
         try:
             part = refit_partition(model, np.zeros(model.n, dtype=int), 1,
@@ -154,7 +153,7 @@ def _partitions(model, k, starts, levels, details):
         return
 
     distinct, seen = {}, set()
-    for name, centers in starts:
+    for name, centers, levels in starts:
         record = dict(start=name)
         details.append(record)
         try:
@@ -189,9 +188,9 @@ def _partitions(model, k, starts, levels, details):
             yield record["start"], part
 
 
-def _evaluate_order(model, k, starts, levels, options):
+def _evaluate_order(model, k, starts, options):
     details = []
-    parts = list(_partitions(model, k, starts, levels, details))
+    parts = list(_partitions(model, k, starts, details))
     summary = dict(k=k, starts=details, distinct_partitions=len(parts), valid_fits=0,
                    selected=False, bic=None, unavailable_reason=None, score_attempts=[])
     if not parts:
@@ -205,7 +204,7 @@ def _evaluate_order(model, k, starts, levels, options):
                    clonal_size=int(output.counts[0]), **output.diagnostics)
     best = None
     for name, part in (*parts, ("pilot", None)):
-        if part is None and (best is not None or k == 1):
+        if part is None and k == 1:
             break
         record = dict(start=name)
         summary["score_attempts"].append(record)
@@ -245,8 +244,8 @@ def search(model, *, max_clusters, progress_callback=None, max_iterations=2000,
     previous = winner = best = None
     orders = []
     for k, current in enumerate(families, 1):
-        starts = () if k == 1 else _starts(previous, current)
-        part, score, row = _evaluate_order(model, k, starts, levels, options)
+        starts = _starts(model, k, previous, current, levels)
+        part, score, row = _evaluate_order(model, k, starts, options)
         previous = current
         orders.append(row)
         if score is not None and (best is None or score.bic < best.bic):

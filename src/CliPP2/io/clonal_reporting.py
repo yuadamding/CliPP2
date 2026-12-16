@@ -79,28 +79,17 @@ def _rows(tumor, a, suffix):
                 yield tumor, mutation, region, a.ccf[i, j], a.multiplicities[i, j]
 
 
-def _write_verified(path, tumor, assignment, suffix):
-    """Stream both passes; compare parsed numbers to the original values."""
+def _write_table(path, tumor, assignment, suffix):
     with path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
         for row in _rows(tumor, assignment, suffix):
             writer.writerow(("NA" if isnan(v) else format(v, ".17g")) if isinstance(v, (float, np.floating)) else v
                             for v in row)
-    with path.open(encoding="utf-8", newline="") as handle:
-        reader = csv.reader(handle, delimiter="\t", strict=True)
-        for cells, row in zip(reader, _rows(tumor, assignment, suffix), strict=True):
-            for cell, value in zip(cells, row, strict=True):
-                if isinstance(value, (float, np.floating)):
-                    matches = cell == "NA" if isnan(value) else float(cell) == value
-                else:
-                    matches = cell == str(value) and "\0" not in cell
-                if not matches:
-                    raise ValueError(f"Failed to verify {suffix} at line {reader.line_num}")
 
 
 def write_results(tumor_id, assignment, output_dir):
-    """Stage and verify three TSVs, rolling back our own links on failure."""
-    if not isinstance(tumor_id, str) or "\0" in tumor_id:
+    """Stage three TSVs once, rolling back only our own links on failure."""
+    if not isinstance(tumor_id, str):
         raise ValueError("Tumor ID must be a nonempty safe path component")
     _safe_tumor_id(tumor_id)
     outdir = Path(output_dir)
@@ -109,7 +98,7 @@ def write_results(tumor_id, assignment, output_dir):
     with tempfile.TemporaryDirectory(prefix=".clipp2-publication-", dir=outdir.parent) as tmp:
         staged = Path(tmp)
         for suffix, path in paths.items():
-            _write_verified(staged / path.name, tumor_id, assignment, suffix)
+            _write_table(staged / path.name, tumor_id, assignment, suffix)
         outdir.mkdir(exist_ok=False)
         owner = outdir.lstat()
         try:
@@ -123,6 +112,8 @@ def write_results(tumor_id, assignment, output_dir):
                         with suppress(FileNotFoundError):
                             if os.path.samestat((staged / path.name).lstat(), path.lstat()):
                                 path.unlink()
-                    outdir.rmdir()
+                    # Concurrent unrelated files may keep the directory nonempty.
+                    with suppress(OSError):
+                        outdir.rmdir()
             raise
     return paths

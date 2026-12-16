@@ -49,7 +49,7 @@ def main(argv=None):
           f"{result.read_counts['imputed_pairs']} input pairs imputed.")
     for row in result.search_diagnostics["orders"]:
         if row["selected"] and row["score_start"] == "pilot":
-            print(f"K={row['k']} qualified only from independent likelihood initialization; "
+            print(f"K={row['k']} scored best from independent likelihood initialization; "
                   "labels come from distance-to-set clustering.")
         elif reason := row["unavailable_reason"]:
             failures = sorted({entry["reason"] for entry in (*row["starts"], *row["score_attempts"])

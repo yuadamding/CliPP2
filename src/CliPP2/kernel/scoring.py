@@ -13,7 +13,7 @@ class WeightConvergenceError(RuntimeError):
 def fit_mixture_weights(log_columns, initial_weights=None):
     """Maximize the joint observed likelihood of an N-by-q log-emission matrix.
 
-    This is a concave weight problem. The reported Frank-Wolfe gap bounds the
+    This is a concave weight problem. The Frank-Wolfe gap bounds the
     remaining log-likelihood improvement at these centers, even with duplicate
     centers or boundary weights. Zero weights are returned for explicit repair
     by the caller. This solves only the weight problem for the permitted
@@ -34,12 +34,8 @@ def fit_mixture_weights(log_columns, initial_weights=None):
     weights = weights / weights.max()
     weights /= weights.sum()
 
-    def result(ll, gap, active_gap):
-        return dict(cluster_weights=weights, log_likelihood=float(ll),
-                    weight_optimality_gap=gap, weight_active_score_gap=active_gap)
-
     if k == 1:
-        return result(offset.sum(), 0., 0.)
+        return weights
     shifted = log_kernel - offset[:, None]
     kernel = np.exp(shifted)
     mass_key, mass_value = None, None
@@ -88,7 +84,7 @@ def fit_mixture_weights(log_columns, initial_weights=None):
     tolerance = 1e-8
     gap, active_gap = gaps(score)
     if gap <= tolerance and active_gap <= tolerance:
-        return result(np.sum(offset+log_mass(weights)), n*gap, active_gap)
+        return weights
     fit = minimize(
         objective,
         weights,
@@ -153,4 +149,4 @@ def fit_mixture_weights(log_columns, initial_weights=None):
         raise WeightConvergenceError("Cluster-weight likelihood optimization produced invalid arithmetic")
     if optimality_gap > n * tolerance or active_gap > tolerance:
         raise WeightConvergenceError("Cluster-weight likelihood optimization did not converge")
-    return result(np.sum(offset + log_mass(weights)), optimality_gap, active_gap)
+    return weights

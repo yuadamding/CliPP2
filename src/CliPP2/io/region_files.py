@@ -4,8 +4,7 @@ from bisect import bisect_right
 from pathlib import Path
 
 from . import TumorTxtError, _identifier, _safe_tumor_id
-from .cn_states import single_cn_state
-from .tumor_txt import _check_normal_cn, _flag, _purity, _read_counts, _read_text_table
+from .tumor_txt import _check_normal_cn, _check_single_state, _flag, _purity, _read_counts, _read_text_table
 
 _FILES = ("snv.txt", "cna.txt", "purity.txt")
 _SNV_COLUMNS = ("chromosome_index", "position", "alt_count", "ref_count")
@@ -63,7 +62,7 @@ def _read_region(path):
     explicit = state_columns.issubset(columns)
     if not explicit and state_columns.intersection(columns):
         raise TumorTxtError(f"{path}: CNA states require both cn_state_id and cn_state_fraction.")
-    groups = {}
+    intervals = {}
     for row in rows:
         chrom = _identifier(row["chromosome_index"], name=f"{path} chromosome_index")
         start, end = (_integer(row[name], name=f"{path} {name}", minimum=1)
@@ -73,30 +72,18 @@ def _read_region(path):
         if start > end or major < minor or total != major + minor:
             raise TumorTxtError(f"{path}: invalid CNA interval {chrom}:{start}-{end}; require "
                                 "start <= end, major_cn >= minor_cn and total_cn = major_cn + minor_cn.")
-        genuine = _flag(row, "mapping_genuine", "_mapping_genuine")
-        groups.setdefault((chrom, start, end), []).append((genuine, major, minor, row))
-
-    intervals = {}
-    for (chrom, start, end), group in groups.items():
         segment = f"{chrom}:{start}-{end}"
-        genuine, major, minor, _ = group[0]
-        if len(group) > 1 and not explicit:
-            raise TumorTxtError(f"{path}: duplicate CNA interval {segment}; multiple states require "
-                                "cn_state_id and cn_state_fraction.")
-        if any(row[0] != genuine for row in group[1:]):
-            raise TumorTxtError(f"{path}: mapping flags disagree across states of {segment}.")
         if explicit:
-            major, minor = single_cn_state(
-                ((row["cn_state_id"], row["cn_state_fraction"], a, b) for _, a, b, row in group),
-                sample_id=path.name, segment_id=segment,
-            )
+            _check_single_state(row, f"{path}: {segment}")
+        genuine = _flag(row, "mapping_genuine", "_mapping_genuine")
         intervals.setdefault(chrom, []).append((start, end, segment, major, minor, genuine))
 
     indexed = {}
     for chrom, segments in intervals.items():
         segments.sort()
         if any(right[0] <= left[1] for left, right in zip(segments, segments[1:])):
-            raise TumorTxtError(f"{path}: overlapping CNA intervals on chromosome {chrom!r}.")
+            raise TumorTxtError(f"{path}: overlapping CNA intervals on chromosome {chrom!r}; "
+                                "require one CN state per segment.")
         indexed[chrom] = ([segment[0] for segment in segments], segments)
     return purity, observations, indexed
 

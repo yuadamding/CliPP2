@@ -111,10 +111,8 @@ class TumorData:
             validate_missing_counts(missing_counts)
             if self.count_imputed.any():
                 raise ValueError("Cannot apply a missing-count policy to already imputed reads")
-        missing = ~self.count_observed & ~self.input_excluded & (missing_counts == "zero_alt")
-        has_measurement = self.measured.any(axis=1)
-        missing &= has_measurement[:, None]
-        if np.any((self.measured | self.count_imputed | missing) & ~self.mapping_genuine):
+        measured = self.measured
+        if np.any((measured | self.count_imputed) & ~self.mapping_genuine):
             raise ValueError("Scientific observations require genuine, unambiguous single-state CN mapping")
         # Preprocessing availability is independent of eligibility and imputation.
         available = self.count_observed & (self.total_counts > 0)
@@ -129,13 +127,17 @@ class TumorData:
         failed &= ~self.input_excluded
         excluded = failed.any(axis=1)
         object.__setattr__(self, "empirical_cp_excluded", readonly_array(excluded))
+        has_measurement = measured.any(axis=1)
         report = dict(self.read_count_report, unmeasured_mutations=int((~has_measurement).sum()),
                       empirical_cp_excluded_mutations=int(excluded.sum()),
                       empirical_cp_failed_pairs=int(failed.sum()))
         if missing_counts is not None:
-            missing[excluded] = False
+            missing = (~self.count_observed & ~self.input_excluded & (missing_counts == "zero_alt")
+                       & (has_measurement & ~excluded)[:, None])
             medians = {}
             if missing.any():
+                if np.any(missing & ~self.mapping_genuine):
+                    raise ValueError("Imputation requires genuine, unambiguous single-state CN mapping")
                 depth, medians = self._imputed_depths(missing)
                 object.__setattr__(self, "total_counts", readonly_array(depth))
                 object.__setattr__(self, "alt_counts", readonly_array(np.where(missing, 0., self.alt_counts)))

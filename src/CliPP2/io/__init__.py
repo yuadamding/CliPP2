@@ -9,10 +9,10 @@ class TumorTxtError(ValueError):
 def _identifier(value: object, *, name: str) -> str:
     text = str(value)
     if (not text or text == "." or text.startswith("#") or text != text.strip()
-            or any(character in text for character in "\t\r\n")):
+            or any(character in text for character in "\0\t\r\n")):
         raise TumorTxtError(
             f"{name} must be a nonempty string without surrounding whitespace, "
-            "tabs, or newlines."
+            "NULs, tabs, or newlines."
         )
     return text
 

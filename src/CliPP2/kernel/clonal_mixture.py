@@ -179,7 +179,7 @@ def _evaluate(model, centers, weights, *, optimize=True, columns=None):
         columns = model.log_columns(centers)
     if not np.isfinite(columns).any(axis=1).all():
         raise MixtureConvergenceError("Mixture cannot explain every informative mutation")
-    weights = fit_mixture_weights(columns, weights)["cluster_weights"] if optimize else weights / weights.sum()
+    weights = fit_mixture_weights(columns, weights) if optimize else weights / weights.sum()
     with np.errstate(divide="ignore"):
         joint = columns + np.log(weights)
     rows = logsumexp(joint, axis=1)
