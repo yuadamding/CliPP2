@@ -10,13 +10,12 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.21",
-    "pandas>=1.5",
     "scipy>=1.10",
     "threadpoolctl>=3.1",
 ]
 
 [project.optional-dependencies]
-dev = ["ruff>=0.12", "pytest>=7"]
+dev = ["ruff>=0.12", "pytest>=7", "pandas>=1.5"]
 
 [project.scripts]
 clipp2 = "CliPP2.cli:main"
@@ -28,8 +27,11 @@ include-package-data = false
 where = ["src"]
 include = ["CliPP2*"]
 
+[tool.setuptools.package-data]
+"CliPP2.kernel" = ["fixed_emissions.cu"]
+
 [tool.setuptools.dynamic]
-version = { attr = "CliPP2._version.__version__" }
+version = { attr = "CliPP2.__version__" }
 
 [tool.ruff]
 target-version = "py310"

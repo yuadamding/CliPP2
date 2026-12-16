@@ -1,9 +1,9 @@
-"""One command for fixed-multiplicity CPU clustering."""
+"""One command for fixed-multiplicity clustering."""
 import argparse
 from pathlib import Path
 
-from ._version import __version__
-from .config import DEFAULT_MAX_CLUSTERS, DEFAULT_MISSING_COUNTS, DEFAULT_PROPOSAL_BUDGET, FitConfig
+from . import __version__
+from .config import DEVICES, MISSING_POLICIES, FitConfig
 
 
 def build_parser():
@@ -11,18 +11,20 @@ def build_parser():
         description="Estimate multiplicities from reads, then cluster mutations at fixed multiplicity.")
     parser.add_argument("--version", action="version", version=__version__)
     fit = parser.add_subparsers(dest="command", required=True).add_parser(
-        "fit", allow_abbrev=False, help="Run one CPU fit.")
+        "fit", allow_abbrev=False, help="Run one tumor fit.",
+        description="Keep SNVs with 0 < empirical CP <= 1.5 in every eligible measured region, then fit jointly.")
     inputs = fit.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--input-dir", type=Path, help="Tumor directory with regional input files.")
     inputs.add_argument("--input-file", type=Path, help="Canonical tumor TSV, optionally gzip-compressed.")
     fit.add_argument("--output-dir", type=Path, required=True, help="New directory for results.")
-    fit.add_argument("--max-clusters", type=int, default=DEFAULT_MAX_CLUSTERS,
-                     help=f"Maximum biological clusters (default: {DEFAULT_MAX_CLUSTERS}).")
+    defaults = FitConfig()
+    fit.add_argument("--device", choices=DEVICES, default=defaults.device,
+                     help="Emission backend (default: %(default)s).")
+    fit.add_argument("--max-clusters", type=int, default=defaults.max_clusters,
+                     help="Maximum clusters including occupied clonal label 0 (default: %(default)s).")
     fit.add_argument("--cpu-threads", type=int, help="Optional BLAS thread limit.")
-    fit.add_argument("--proposal-budget", type=int, default=DEFAULT_PROPOSAL_BUDGET,
-                     help=f"Optional search proposals (default: {DEFAULT_PROPOSAL_BUDGET}).")
-    fit.add_argument("--missing-counts", choices=("zero_alt", "unobserved"), default=DEFAULT_MISSING_COUNTS,
-                     help=f"Missing read-count policy (default: {DEFAULT_MISSING_COUNTS}).")
+    fit.add_argument("--missing-counts", choices=MISSING_POLICIES, default=defaults.missing_counts,
+                     help="Missing read-count policy (default: %(default)s).")
     return parser
 
 
@@ -34,20 +36,25 @@ def main(argv=None):
     if args.input_file is not None and not args.input_file.is_file():
         parser.error(f"--input-file must name an existing file: {args.input_file}")
     try:
-        config = FitConfig(
-            max_clusters=args.max_clusters, cpu_threads=args.cpu_threads,
-            proposal_budget=args.proposal_budget,
-            missing_counts=args.missing_counts,
-        )
+        config = FitConfig(max_clusters=args.max_clusters, cpu_threads=args.cpu_threads,
+                           missing_counts=args.missing_counts, device=args.device)
     except ValueError as error:
         parser.error(str(error))
     from .workflow import run_workflow
     result = run_workflow(args.input_dir or args.input_file, args.output_dir, config)
     print(f"{result.tumor_id}: fitted {len(result.assignment.mutation_ids)}/{result.input_mutations} mutations; "
-          f"{result.fit.biological_count} biological clusters; BIC {result.fit.bic:.6g}; "
+          f"{result.read_counts['empirical_cp_excluded_mutations']} excluded by empirical CP; "
+          f"{result.score.k} clusters selected among qualified orders; BIC {result.score.bic:.6g}; "
           f"{result.read_counts['imputed_pairs']} input pairs imputed.")
-    if incomplete := result.search_diagnostics["incomplete_counts"]:
-        print(f"Some mandatory starts did not qualify for cluster counts: {', '.join(map(str, incomplete))}.")
+    for row in result.search_diagnostics["orders"]:
+        if reason := row["unavailable_reason"]:
+            failures = sorted({entry["reason"] for entry in (*row["starts"], *row["score_attempts"])
+                               if "reason" in entry})
+            print(f"K={row['k']} unavailable: {reason} ({'; '.join(failures)}).")
+    if result.search_diagnostics["forced_all_clonal"]:
+        print("WARNING: Only K=1 qualified. All mutations are clonal by constraint, not independent evidence.")
+    elif result.partition.diagnostics["forced_clonal"]:
+        print("WARNING: Occupancy forced a clonal assignment at the final distance step.")
 
 
 if __name__ == "__main__":

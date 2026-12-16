@@ -1,10 +1,13 @@
 """Validated mutation–region evidence and its distinct read masks."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from types import MappingProxyType
 
 import numpy as np
+
+from ..config import validate_missing_counts
+from . import _identifier, _safe_tumor_id
 
 PURITY_MEAN_ATOL = 1e-10
 
@@ -41,11 +44,11 @@ class TumorData:
     mapping_genuine: np.ndarray | None = None
     count_imputed: np.ndarray | None = None
     read_count_report: Mapping = field(default_factory=dict)
+    missing_counts: InitVar[str | None] = None
     fixed_multiplicity: np.ndarray = field(init=False, repr=False)
+    empirical_cp_excluded: np.ndarray = field(init=False, repr=False)
 
-    def __post_init__(self):
-        from .tumor_txt import _identifier, _safe_tumor_id
-
+    def __post_init__(self, missing_counts):
         object.__setattr__(self, "tumor_id", _safe_tumor_id(self.tumor_id))
         for name in ("mutation_ids", "region_ids"):
             ids = tuple(getattr(self, name))
@@ -84,16 +87,21 @@ class TumorData:
         if np.any(self.count_imputed & (self.count_observed | self.input_excluded |
                                         (self.alt_counts != 0) | (self.total_counts == 0))):
             raise ValueError("Imputation requires an eligible missing observation with zero ALT and positive depth")
-        if np.any(self.informative & ~self.mapping_genuine):
+        if missing_counts is not None:
+            validate_missing_counts(missing_counts)
+            if self.count_imputed.any():
+                raise ValueError("Cannot apply a missing-count policy to already imputed reads")
+        missing = ~self.count_observed & ~self.input_excluded & (missing_counts == "zero_alt")
+        if np.any((self.measured | self.count_imputed | missing) & ~self.mapping_genuine):
             raise ValueError("Scientific observations require genuine, unambiguous single-state CN mapping")
-        object.__setattr__(self, "read_count_report", freeze_record(self.read_count_report))
         # Preprocessing availability is independent of eligibility and imputation.
         available = self.count_observed & (self.total_counts > 0)
         calls = np.full(shape, np.nan)
         calls[available] = 1.
         positive = available & (self.alt_counts > 0)
         rho = self.purity[positive]
-        denominator = rho * self.total_cn[positive] + 2. * (1. - rho)
+        total_cn = self.total_cn[positive]
+        denominator = rho * total_cn + 2. * (1. - rho)
         fraction = self.alt_counts[positive] / self.total_counts[positive]
         with np.errstate(over="ignore"):
             copy_scale = denominator / rho
@@ -105,13 +113,49 @@ class TumorData:
         calls[positive] = np.clip(np.rint(raw), 1., self.major_cn[positive])
         object.__setattr__(self, "fixed_multiplicity", readonly_array(calls))
 
+        # Empirical cellular prevalence, not fitted CCF. Measured ALT=0
+        # has CP=0; a single failing region removes the entire mutation.
+        with np.errstate(divide="ignore", over="ignore"):
+            cp = 2. / (calls[positive] / fraction - total_cn + 2.)
+        failed = available & ~self.input_excluded
+        failed[positive] &= ~((cp > 0.) & (cp <= 1.5))
+        excluded = failed.any(axis=1)
+        object.__setattr__(self, "empirical_cp_excluded", readonly_array(excluded))
+        report = dict(self.read_count_report, empirical_cp_excluded_mutations=int(excluded.sum()),
+                      empirical_cp_failed_pairs=int(failed.sum()))
+        if missing_counts is not None:
+            missing[excluded] = False
+            medians = {}
+            if missing.any():
+                depth, medians = self._imputed_depths(missing)
+                object.__setattr__(self, "total_counts", readonly_array(depth))
+                object.__setattr__(self, "alt_counts", readonly_array(np.where(missing, 0., self.alt_counts)))
+                object.__setattr__(self, "count_imputed", readonly_array(missing))
+            report.update(policy=missing_counts, imputed_pairs=int(missing.sum()), regional_medians=medians)
+        object.__setattr__(self, "read_count_report", freeze_record(report))
+
+    def _imputed_depths(self, missing):
+        """Use retained measured depths only; round a half-integer median up."""
+        depth = self.total_counts.copy()
+        measured = self.measured & ~self.empirical_cp_excluded[:, None]
+        medians = {}
+        for j in np.flatnonzero(missing.any(axis=0)):
+            region = self.region_ids[j]
+            values = np.sort(depth[measured[:, j], j])
+            n = len(values)
+            if not n:
+                raise ValueError(f"No regional median is available for {region!r} after empirical CP filtering.")
+            medians[region] = (int(values[(n-1)//2]) + int(values[n//2]) + 1)//2
+            depth[missing[:, j], j] = medians[region]
+        return depth, medians
+
     @property
     def total_cn(self):
         return self.major_cn + self.minor_cn
 
     @property
     def informative(self):
-        return ~self.input_excluded & (self.count_observed | self.count_imputed) & (self.total_counts > 0)
+        return (self.measured | self.count_imputed) & ~self.empirical_cp_excluded[:, None]
 
     @property
     def measured(self):

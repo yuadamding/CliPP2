@@ -1,4 +1,5 @@
 """Joint CCF mixture conditional on fixed mutation–region multiplicities."""
+from contextlib import suppress
 from dataclasses import dataclass
 import math
 
@@ -6,6 +7,7 @@ import numpy as np
 from scipy.optimize import brentq, minimize
 from scipy.special import gammaln, logsumexp, xlog1py, xlogy
 
+from ..config import DEFAULT_DEVICE, validate_device
 from ..io.data import TumorData, freeze_record, readonly_array
 from .scoring import WeightConvergenceError, fit_mixture_weights
 
@@ -67,21 +69,20 @@ def _fixed_multiplicity_coordinate(alt_mass, slopes, ref_mass):
 class ClonalModel:
     """Prepare shared fixed-dose likelihood slopes, clonal emissions and CCF pilots."""
 
-    def __init__(self, data):
+    def __init__(self, data, *, device=DEFAULT_DEVICE):
         if not isinstance(data, TumorData):
             raise TypeError("ClonalModel requires validated TumorData")
-        self.data = data
+        validate_device(device)
         mask = data.informative
         ids, regions = data.mutation_ids, data.region_ids
         rows = sorted(np.flatnonzero(mask.any(axis=1)), key=ids.__getitem__)
         cols = sorted(range(len(regions)), key=regions.__getitem__)
         if not rows:
-            raise ValueError("No informative positive-depth mutation remains")
+            raise ValueError("No informative positive-depth mutation remains after empirical CP filtering")
         ix = np.ix_(rows, cols)
         self.mutation_ids = tuple(ids[i] for i in rows)
         self.region_ids = tuple(regions[j] for j in cols)
         self.observed = readonly_array(mask[ix])
-        self.measured = readonly_array(data.measured[ix])
         self.excluded = readonly_array(data.input_excluded[ix])
         self.n, self.r = self.observed.shape
         if not self.observed.any(axis=0).all():
@@ -95,17 +96,44 @@ class ClonalModel:
         denominator = purity*data.total_cn[ix] + 2.*(1.-purity)
         # Imputed zero ALT is fitting evidence at internal dose one, never a
         # public multiplicity call. All other uninformative entries are inert.
-        dose = np.where(self.measured, self.fixed_multiplicity, data.count_imputed[ix])
+        dose = np.where(data.measured[ix], self.fixed_multiplicity, data.count_imputed[ix])
         self.scaling = readonly_array(purity*dose / denominator)
         self.constants = readonly_array(
             gammaln(self.depth + 1.) - gammaln(self.alt + 1.) - gammaln(self.ref + 1.))
-        self.log_clonal = readonly_array(self.regional_columns(np.ones(self.r)).sum(axis=1))
         self._slopes = tuple(np.unique(self.scaling[:, r], return_inverse=True) for r in range(self.r))
-        pilots = np.full_like(self.alt, np.nan)
-        np.divide(self.alt, self.depth * self.scaling, out=pilots, where=self.observed)
-        self.pilots = readonly_array(np.clip(pilots, 0., 1.))
-        self.pooled_pilots = readonly_array(
-            [self.coordinate_mle(r, np.ones(self.n), fallback=.5) for r in range(self.r)])
+        self._device = device
+        self._cuda_emissions = None
+        if device == "cuda":
+            from .cuda import CudaEmissions
+
+            self._cuda_emissions = CudaEmissions(self.scaling, self.constants, self.alt, self.ref, self._slopes)
+        try:
+            self.log_clonal = readonly_array(self.regional_columns(np.ones(self.r)).sum(axis=1))
+            pilots = np.full_like(self.alt, np.nan)
+            np.divide(self.alt, self.depth * self.scaling, out=pilots, where=self.observed)
+            self.pilots = readonly_array(np.clip(pilots, 0., 1.))
+            all_rows = np.ones(self.n)
+            self.pooled_pilots = readonly_array(
+                [self.coordinate_mle(r, all_rows, fallback=.5) for r in range(self.r)])
+        except BaseException:
+            with suppress(Exception):
+                self.close()
+            raise
+
+    def close(self):
+        if self._cuda_emissions is not None:
+            emissions, self._cuda_emissions = self._cuda_emissions, None
+            emissions.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, *exc):
+        if exc_type is None:
+            self.close()
+        else:
+            with suppress(Exception):
+                self.close()
 
     def coordinate_mle(self, region, posterior, fallback):
         slopes, inverse = self._slopes[region]
@@ -116,6 +144,10 @@ class ClonalModel:
         return _fixed_multiplicity_coordinate(alt, slopes, ref_mass)
 
     def regional_columns(self, center):
+        if self._device == "cuda":
+            if self._cuda_emissions is None:
+                raise RuntimeError("CUDA model is closed.")
+            return self._cuda_emissions.regional_columns(center)
         p = np.minimum(1., self.scaling * center)
         return self.constants + xlogy(self.alt, p) + xlog1py(self.ref, -p)
 
@@ -260,14 +292,13 @@ def _refine(model, template, state, maximum, tolerance):
                 return state, residual, iteration
         if iteration == maximum:
             break
-        if iteration % 8 == 7:
-            new = _rescue(model, template, state, min(32, maximum-iteration), tolerance)
-        else:
+        new = None
+        if iteration % 8 != 7:
             centers = _em(model, template, state)
             new = _evaluate(model, template, centers, state.posterior.mean(axis=0),
                             optimize=False)
-            if new.log_likelihood <= state.log_likelihood + 1e-10:
-                new = _rescue(model, template, state, min(32, maximum-iteration), tolerance)
+        if new is None or new.log_likelihood <= state.log_likelihood + 1e-10:
+            new = _rescue(model, template, state, min(32, maximum-iteration), tolerance)
         if new.log_likelihood >= state.log_likelihood:
             state = new
     raise MixtureConvergenceError(f"Free centers failed projected stationarity: residual={residual:.3g}")
@@ -328,9 +359,9 @@ def fit_start(model, template, centers, weights=None, *, max_iterations=2000, gr
     active_centers = state.centers[used[len(template):]]
     active_weights = state.weights[used]
     ll = state.log_likelihood
-    bic = -2.*ll + (active_centers.size + len(active_weights)-1)*math.log(model.n)
-    return ClonalFit(active_template, active_centers, active_weights, ll, bic,
-                     state.posterior[:, used], dict(
+    bic = -2.*ll + (active_centers.size + len(active_weights)-1)*np.log(model.n)
+    posterior = state.posterior if used.all() else state.posterior[:, used]
+    return ClonalFit(active_template, active_centers, active_weights, ll, float(bic), posterior, dict(
                          requested_template=requested_template, qualified_template=template,
                          interior_restart=interior_restart, iterations=iterations,
                          projected_gradient_residual=residual,

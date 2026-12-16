@@ -5,7 +5,7 @@ import json
 
 import numpy as np
 
-from .tumor_txt import TumorTxtError, _finite_float, _identifier
+from . import TumorTxtError, _finite_float, _identifier
 
 
 _FIELDS = ("cn_state_id", "cn_state_fraction", "major_cn", "minor_cn")

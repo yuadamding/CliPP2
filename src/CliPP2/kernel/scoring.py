@@ -33,14 +33,13 @@ def fit_mixture_weights(log_columns, initial_weights=None):
         raise ValueError("Initial cluster weights must be nonnegative, finite and nonzero")
     weights = weights / weights.max()
     weights /= weights.sum()
+
+    def result(ll, gap, active_gap):
+        return dict(cluster_weights=weights, log_likelihood=float(ll),
+                    weight_optimality_gap=gap, weight_active_score_gap=active_gap)
+
     if k == 1:
-        result = {
-            "cluster_weights": np.ones(1),
-            "log_likelihood": float(offset.sum()),
-            "weight_optimality_gap": 0.0,
-            "weight_active_score_gap": 0.0,
-        }
-        return result
+        return result(offset.sum(), 0., 0.)
     shifted = log_kernel - offset[:, None]
     kernel = np.exp(shifted)
     mass_key, mass_value = None, None
@@ -54,10 +53,9 @@ def fit_mixture_weights(log_columns, initial_weights=None):
             mass = kernel @ w
             with np.errstate(divide="ignore"):
                 value = np.log(mass)
-                log_weights = np.log(w)
-            underflow = mass < np.finfo(float).tiny
-            if underflow.any():
-                value[underflow] = logsumexp(shifted[underflow] + log_weights, axis=1)
+                underflow = mass < np.finfo(float).tiny
+                if underflow.any():
+                    value[underflow] = logsumexp(shifted[underflow] + np.log(w), axis=1)
             mass_key, mass_value = key, value
         return mass_value
 
@@ -71,6 +69,10 @@ def fit_mixture_weights(log_columns, initial_weights=None):
         ratios = shifted - log_mass(w)[:, None]
         return -np.exp(np.minimum(ratios, 345.)).mean(axis=0)
 
+    def gaps(score):
+        peak = score.max()
+        return max(0., float(peak - 1.)), float(peak - score[weights > 0].min())
+
     # An impossible supplied boundary is an optimizer start, not an extra
     # constraint. Uniform weights are feasible because every row has support.
     if not np.isfinite(objective(weights)):
@@ -78,18 +80,15 @@ def fit_mixture_weights(log_columns, initial_weights=None):
     # Huge boundary derivatives are unsuitable for SLSQP's quadratic step;
     # retain the better boundary as a candidate, but begin from the interior.
     boundary = weights.copy()
-    if np.max(-gradient(weights)) > 1e100:
+    score = -gradient(weights)
+    if score.max() > 1e100:
         weights = np.ones(k)/k
+        score = -gradient(weights)
 
     tolerance = 1e-8
-    warm_score = -gradient(weights)
-    warm_gap = max(0., float(warm_score.max()-1.))
-    warm_active_gap = float(warm_score.max()-warm_score[weights > 0].min())
-    if warm_gap <= tolerance and warm_active_gap <= tolerance:
-        return {"cluster_weights": weights,
-                "log_likelihood": float(np.sum(offset+log_mass(weights))),
-                "weight_optimality_gap": n*warm_gap,
-                "weight_active_score_gap": warm_active_gap}
+    gap, active_gap = gaps(score)
+    if gap <= tolerance and active_gap <= tolerance:
+        return result(np.sum(offset+log_mass(weights)), n*gap, active_gap)
     fit = minimize(
         objective,
         weights,
@@ -114,13 +113,13 @@ def fit_mixture_weights(log_columns, initial_weights=None):
     # Previously zero weights may enter; no likelihood or support is discarded.
     for _ in range(10000):
         score = -gradient(weights)
-        positive = np.flatnonzero(weights > 0)
-        active_gap = float(score.max() - score[positive].min())
+        gap, active_gap = gaps(score)
         # A tiny but positive unsupported weight barely changes the global
         # gap. Check active-coordinate stationarity as well, so exact line
         # searches reach true boundary zeros without an arbitrary weight floor.
-        if max(0.0, float(score.max() - 1.0)) <= tolerance and active_gap <= tolerance:
+        if gap <= tolerance and active_gap <= tolerance:
             break
+        positive = np.flatnonzero(weights > 0)
         grow = int(np.argmax(score))
         shrink = int(positive[np.argmin(score[positive])])
         if grow == shrink:
@@ -130,9 +129,9 @@ def fit_mixture_weights(log_columns, initial_weights=None):
         amount = weights[shrink]
         high = np.maximum(shifted[:, grow], shifted[:, shrink])
         with np.errstate(divide="ignore", invalid="ignore"):
-            delta = np.abs(shifted[:, grow]-shifted[:, shrink])
-            numerator = np.log(amount) + high + np.log(-np.expm1(-delta))
-            sign = np.sign(shifted[:, grow]-shifted[:, shrink])
+            delta = shifted[:, grow] - shifted[:, shrink]
+            numerator = np.log(amount) + high + np.log(-np.expm1(-np.abs(delta)))
+            sign = np.sign(delta)
         numerator = np.where(shifted[:, grow] == shifted[:, shrink], -np.inf, numerator)
         sign = np.where(np.isneginf(high), 0., sign)
 
@@ -141,26 +140,17 @@ def fit_mixture_weights(log_columns, initial_weights=None):
             trial[grow] += fraction*amount
             trial[shrink] = amount*(1.-fraction)
             log_ratio = numerator-log_mass(trial)
-            value = float(np.mean(sign*np.exp(np.minimum(log_ratio, 345.))))
-            return value
+            return float(np.mean(sign*np.exp(np.minimum(log_ratio, 345.))))
 
         fraction = 1.0 if derivative(1.0) >= 0 else brentq(derivative, 0.0, 1.0, xtol=1e-14)
-        transfer = fraction * weights[shrink]
+        transfer = fraction * amount
         weights[grow] += transfer
-        weights[shrink] = 0.0 if fraction == 1.0 else weights[shrink] - transfer
+        weights[shrink] = amount - transfer
         weights /= weights.sum()
-    score = -gradient(weights)
-    optimality_gap = n * max(0.0, float(score.max() - 1.0))
-    active_gap = float(score.max() - score[weights > 0].min())
+    gap, active_gap = gaps(-gradient(weights))
+    optimality_gap = n * gap
     if not np.isfinite([objective(weights), optimality_gap, active_gap]).all():
-        raise FloatingPointError("Cluster-weight likelihood optimization produced invalid arithmetic")
+        raise WeightConvergenceError("Cluster-weight likelihood optimization produced invalid arithmetic")
     if optimality_gap > n * tolerance or active_gap > tolerance:
         raise WeightConvergenceError("Cluster-weight likelihood optimization did not converge")
-    likelihood = float(np.sum(offset + log_mass(weights)))
-    result = {
-        "cluster_weights": weights,
-        "log_likelihood": likelihood,
-        "weight_optimality_gap": optimality_gap,
-        "weight_active_score_gap": active_gap,
-    }
-    return result
+    return result(np.sum(offset + log_mass(weights)), optimality_gap, active_gap)

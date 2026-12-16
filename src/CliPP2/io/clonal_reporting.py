@@ -1,18 +1,20 @@
-"""Biological MAP assignments and three-table publication."""
+"""Frozen occupied assignments and three-table publication."""
 from contextlib import suppress
+import csv
 from dataclasses import dataclass, fields
-import math
+from math import isnan
 import os
 from pathlib import Path
 import tempfile
 
 import numpy as np
-import pandas as pd
 
+from ..kernel.distance_set import full_centers
+from . import _safe_tumor_id
 from .data import readonly_array
 
 
-OUTPUT_SCHEMA = 18
+OUTPUT_SCHEMA = 19
 OUTPUT_SUFFIXES = ("mutation_clusters.tsv", "cluster_centers.tsv",
                    "mutation_region_multiplicity.tsv")
 
@@ -26,12 +28,9 @@ class BiologicalAssignment:
     component_labels: np.ndarray
     labels: np.ndarray
     centers: np.ndarray
-    weights: np.ndarray
+    proportions: np.ndarray
     ccf: np.ndarray
     multiplicities: np.ndarray
-    log_likelihood: float
-    bic: float
-    parameter_count: int
 
     def __post_init__(self):
         for field in fields(self):
@@ -40,65 +39,77 @@ class BiologicalAssignment:
                 object.__setattr__(self, field.name, readonly_array(value))
 
 
-def assign_biological(model, fit):
-    """Order biological components and retain the frozen multiplicities."""
-    template, centers, weights, posterior = fit.template, fit.centers, fit.weights, fit.responsibilities
-    q, s = len(template), len(centers)
-    if (template not in ((), ("C",))
-            or q+s == 0 or centers.shape != (s, model.r) or weights.shape != (q+s,)
-            or not np.isfinite(centers).all() or np.any((centers < 0.) | (centers > 1.))
-            or np.any(np.all(centers == 1., axis=1)) or len(np.unique(centers, axis=0)) != s
-            or not np.isfinite(weights).all() or np.any(weights <= 0.)
-            or not math.isclose(math.fsum(weights), 1., rel_tol=0., abs_tol=1e-12)
-            or not math.isfinite(fit.log_likelihood) or not math.isfinite(fit.bic)):
-        raise ValueError("Selected fit is not an active canonical component model")
-    if (posterior.shape != (model.n, q+s) or not np.isfinite(posterior).all() or np.any(posterior < 0.)
-            or not np.allclose(posterior.sum(axis=1), 1., rtol=0., atol=1e-10)):
-        raise ValueError("Selected fit has invalid responsibilities")
+def assign_biological(model, partition):
+    """Permute occupied hard groups only; the auxiliary scorer has no role here."""
+    free, supported = partition.free_centers, partition.supported
+    z, counts = partition.labels, partition.counts
+    k = len(counts)
+    if (k < 1 or free.shape != (k - 1, model.r) or supported.shape != free.shape
+            or not np.isfinite(free).all() or np.any((free < 0.) | (free > 1.))
+            or z.shape != (model.n,) or np.any(counts <= 0)
+            or not np.array_equal(np.bincount(z), counts)):
+        raise ValueError("Invalid occupied hard partition")
+    if not np.isfinite(model.log_clonal[z == 0]).all():
+        raise ValueError("Clonal label has no finite clonal evidence")
 
-    order = np.r_[np.arange(q), q + np.argsort(-np.linalg.norm(centers, axis=1), kind="stable")]
-    component_labels = np.arange(0 if q else 1, s+1)
-    biological_centers = np.vstack((np.ones((q, model.r)), centers))[order]
-    maximum = np.argmax(posterior[:, order], axis=1)
-    labels = component_labels[maximum]  # First maximum: smallest public label.
-    if q and not np.isfinite(model.log_clonal[labels == 0]).all():
-        raise ValueError("Clonal MAP label has no finite clonal evidence")
-    ccf = biological_centers[maximum].copy()
+    order = np.r_[0, 1 + np.argsort(-np.linalg.norm(free, axis=1), kind="stable")]
+    labels = np.argsort(order)[z]
+    centers = full_centers(np.where(supported, free, np.nan))[order]
+    ccf = centers[labels]
     ccf[model.excluded] = np.nan
-    return BiologicalAssignment(model.mutation_ids, model.region_ids, component_labels, labels,
-        biological_centers, weights[order], ccf, model.fixed_multiplicity,
-        fit.log_likelihood, fit.bic, fit.degrees_of_freedom)
+    return BiologicalAssignment(model.mutation_ids, model.region_ids, np.arange(k), labels,
+                                centers, counts[order] / model.n, ccf, model.fixed_multiplicity)
+
+
+def _rows(tumor, a, suffix):
+    phi = tuple("phi_" + r for r in a.region_ids)
+    if suffix == OUTPUT_SUFFIXES[0]:
+        yield "tumor_id", "mutation_id", "cluster_label", *phi
+        for mutation, label, ccf in zip(a.mutation_ids, a.labels, a.ccf, strict=True):
+            yield tumor, mutation, label, *ccf
+    elif suffix == OUTPUT_SUFFIXES[1]:
+        yield "tumor_id", "cluster_label", "cluster_size", *phi
+        counts = np.bincount(a.labels, minlength=len(a.component_labels))
+        for label, size, center in zip(a.component_labels, counts, a.centers, strict=True):
+            yield tumor, label, size, *center
+    else:
+        yield "tumor_id", "mutation_id", "region_id", "phi", "multiplicity_call"
+        for i, mutation in enumerate(a.mutation_ids):
+            for j, region in enumerate(a.region_ids):
+                yield tumor, mutation, region, a.ccf[i, j], a.multiplicities[i, j]
+
+
+def _write_verified(path, tumor, assignment, suffix):
+    """Stream both passes; compare parsed numbers to the original values."""
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+        for row in _rows(tumor, assignment, suffix):
+            writer.writerow(("NA" if isnan(v) else format(v, ".17g")) if isinstance(v, (float, np.floating)) else v
+                            for v in row)
+    with path.open(encoding="utf-8", newline="") as handle:
+        reader = csv.reader(handle, delimiter="\t", strict=True)
+        for cells, row in zip(reader, _rows(tumor, assignment, suffix), strict=True):
+            for cell, value in zip(cells, row, strict=True):
+                if isinstance(value, (float, np.floating)):
+                    matches = cell == "NA" if isnan(value) else float(cell) == value
+                else:
+                    matches = cell == str(value) and "\0" not in cell
+                if not matches:
+                    raise ValueError(f"Failed to verify {suffix} at line {reader.line_num}")
 
 
 def write_results(tumor_id, assignment, output_dir):
     """Stage and verify three TSVs, rolling back our own links on failure."""
-    if (not isinstance(tumor_id, str) or not tumor_id or tumor_id in (".", "..")
-            or tumor_id.startswith("#") or tumor_id.strip() != tumor_id
-            or any(c in tumor_id for c in "/\\\t\r\n\0")):
+    if not isinstance(tumor_id, str) or "\0" in tumor_id:
         raise ValueError("Tumor ID must be a nonempty safe path component")
-    labels, cluster_labels = assignment.labels, assignment.component_labels
-    ids, regions = assignment.mutation_ids, assignment.region_ids
-    wide = pd.DataFrame(dict(tumor_id=tumor_id, mutation_id=ids, cluster_label=labels))
-    cluster = pd.DataFrame(dict(tumor_id=tumor_id, cluster_label=cluster_labels,
-        cluster_size=np.bincount(labels, minlength=int(cluster_labels[-1])+1)[cluster_labels]))
-    for j, region in enumerate(regions):
-        wide["phi_"+region] = assignment.ccf[:, j]
-        cluster["phi_"+region] = assignment.centers[:, j]
-    long = pd.DataFrame(dict(tumor_id=tumor_id, mutation_id=np.repeat(ids, len(regions)),
-        region_id=np.tile(regions, len(ids)), phi=assignment.ccf.ravel(),
-        multiplicity_call=assignment.multiplicities.ravel()))
+    _safe_tumor_id(tumor_id)
     outdir = Path(output_dir)
     paths = {suffix: outdir/(tumor_id+"_"+suffix) for suffix in OUTPUT_SUFFIXES}
     outdir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".clipp2-publication-", dir=outdir.parent) as tmp:
         staged = Path(tmp)
-        for path, table in zip(paths.values(), (wide, cluster, long)):
-            target = staged / path.name
-            table.to_csv(target, sep="\t", index=False, float_format="%.17g", na_rep="NA")
-            keys = {key: str for key in ("tumor_id", "mutation_id", "region_id") if key in table}
-            readback = pd.read_csv(target, sep="\t", dtype=keys, keep_default_na=False,
-                na_values={key: ["NA"] for key in table if key not in keys}, float_precision="round_trip")
-            pd.testing.assert_frame_equal(table, readback, check_dtype=False, check_exact=True)
+        for suffix, path in paths.items():
+            _write_verified(staged / path.name, tumor_id, assignment, suffix)
         outdir.mkdir(exist_ok=False)
         owner = outdir.lstat()
         try:

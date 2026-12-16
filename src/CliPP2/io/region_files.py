@@ -3,10 +3,9 @@
 from bisect import bisect_right
 from pathlib import Path
 
+from . import TumorTxtError, _identifier, _safe_tumor_id
 from .cn_states import single_cn_state
-from .tumor_txt import (
-    TumorTxtError, _check_normal_cn, _finite_float, _identifier, _provenance_flag, _read_text_table, _safe_tumor_id,
-)
+from .tumor_txt import _check_normal_cn, _flag, _purity, _read_counts, _read_text_table
 
 _FILES = ("snv.txt", "cna.txt", "purity.txt")
 _SNV_COLUMNS = ("chromosome_index", "position", "alt_count", "ref_count")
@@ -18,12 +17,11 @@ def _regions(path: Path) -> tuple[Path, ...]:
     """One complete root bundle or immediate regional bundles; never recurse."""
     if not path.is_dir():
         raise FileNotFoundError(f"Tumor input directory does not exist: {path}")
-    direct = any((path / name).exists() for name in _FILES)
-    children = tuple(sorted(
-        (child for child in path.iterdir() if child.is_dir()
-         and any((child / name).exists() for name in _FILES)),
-        key=lambda child: child.name,
-    ))
+    def has_files(folder):
+        return any((folder / name).exists() for name in _FILES)
+
+    direct = has_files(path)
+    children = tuple(sorted(p for p in path.iterdir() if p.is_dir() and has_files(p)))
     if direct and children:
         raise TumorTxtError(f"{path}: ambiguous mixture of root and regional input files.")
     regions = (path,) if direct else children
@@ -49,9 +47,7 @@ def _read_region(path):
     tokens = (path / "purity.txt").read_text(encoding="utf-8").split()
     if len(tokens) != 1:
         raise TumorTxtError(f"{path}/purity.txt must contain exactly one number.")
-    purity = _finite_float(tokens[0], name=f"{path} purity")
-    if not 0 < purity <= 1:
-        raise TumorTxtError(f"{path} purity must lie in (0, 1].")
+    purity = _purity(tokens[0], path)
 
     _, _, rows = _read_text_table(path / "snv.txt", columns=_SNV_COLUMNS, canonical=False)
     observations = {}
@@ -60,11 +56,7 @@ def _read_region(path):
                  _integer(row["position"], name=f"{path} position", minimum=1))
         if locus in observations:
             raise TumorTxtError(f"{path}: duplicate SNV locus {locus!r}.")
-        observed = _provenance_flag(row, ("count_observed",), "Read observation")
-        counts = tuple(None if row[name] == "." and not observed else _integer(row[name], name=f"{path} {name}")
-                       for name in ("alt_count", "ref_count"))
-        observations[locus] = (*counts, observed, _provenance_flag(
-            row, ("input_excluded",), "Input exclusion", default=False))
+        observations[locus] = _read_counts(row, path, _integer)
 
     _, columns, rows = _read_text_table(path / "cna.txt", columns=_CNA_COLUMNS, canonical=False, allow_empty=True)
     state_columns = {"cn_state_id", "cn_state_fraction"}
@@ -81,7 +73,7 @@ def _read_region(path):
         if start > end or major < minor or total != major + minor:
             raise TumorTxtError(f"{path}: invalid CNA interval {chrom}:{start}-{end}; require "
                                 "start <= end, major_cn >= minor_cn and total_cn = major_cn + minor_cn.")
-        genuine = _provenance_flag(row, ("mapping_genuine", "_mapping_genuine"), "Genuine-mapping")
+        genuine = _flag(row, "mapping_genuine", "_mapping_genuine")
         groups.setdefault((chrom, start, end), []).append((genuine, major, minor, row))
 
     intervals = {}

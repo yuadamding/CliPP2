@@ -1,10 +1,8 @@
 """CliPP2: joint regional CCF clustering at fixed preprocessing multiplicity."""
 
-from __future__ import annotations
-
 from importlib import import_module
 
-from ._version import __version__
+__version__ = "2.0.0"
 
 _EXPORTS = {
     "FitConfig": ".config",

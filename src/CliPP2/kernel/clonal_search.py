@@ -1,74 +1,101 @@
-"""Deterministic starts and bounded discovery for the fixed-multiplicity mixture."""
-from collections import Counter, deque
+"""Enumerate occupied hard partitions and score each order independently."""
+from collections.abc import Mapping
 from dataclasses import dataclass
-from itertools import combinations
 from numbers import Integral
 
 import numpy as np
-from scipy.special import logsumexp
 
+from ..io.data import freeze_record
 from .clonal_mixture import MixtureConvergenceError, fit_start
+from .distance_set import (
+    CollapsedPartition, DistanceConvergenceError, InfeasiblePartition, Partition,
+    fit_distance_set, full_centers, penalty_schedule, refit_partition,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class OrderScore:
+    """Scalar summary only: scoring parameters never enter hard assignments."""
+
+    k: int
+    log_likelihood: float
+    df: int
+    bic: float
+    clonal_weight: float
 
 
 @dataclass(frozen=True, slots=True)
 class SearchResult:
-    best: object
-    diagnostics: dict
+    best: Partition
+    score: OrderScore
+    diagnostics: Mapping
 
 
-@dataclass(frozen=True, slots=True)
-class _Start:
-    template: tuple[str, ...]
-    centers: np.ndarray
-    weights: np.ndarray | None = None
+class CollapsedOrder(MixtureConvergenceError):
+    """The scored mixture no longer has the requested fixed-C order."""
+
+
+def score_order(model, partition, **options):
+    k = len(partition.counts)
+    if k == 1:
+        ll = float(model.log_clonal.sum())
+        if not np.isfinite(-2. * ll):
+            raise MixtureConvergenceError("Nonfinite all-clonal BIC")
+        return OrderScore(1, ll, 0, -2. * ll, 1.)
+    fit = fit_start(model, ("C",), partition.free_centers.copy(),
+                    weights=partition.counts / model.n, **options)
+    if not np.isfinite(fit.weights).all():
+        raise MixtureConvergenceError("Nonfinite mixture weights")
+    if fit.template != ("C",) or fit.weights[0] <= 0.:
+        raise CollapsedOrder("Fixed clonal component lost its weight")
+    if fit.biological_count != k or np.any(fit.weights <= 0.):
+        raise CollapsedOrder("Duplicate center or zero-weight free component")
+    df = (k - 1) * (model.r + 1)
+    if fit.degrees_of_freedom != df:
+        raise ValueError("Inconsistent fixed-C parameter count")
+    if not np.isfinite(fit.bic):
+        raise MixtureConvergenceError("Nonfinite mixture BIC")
+    return OrderScore(k, float(fit.log_likelihood), df, float(fit.bic), float(fit.weights[0]))
 
 
 def _interior(centers):
-    # Only starts are nudged. The optimizer sees the full closed [0,1] box.
-    # In particular, no seed is converted to fixed C before it can move.
+    # Only pilot seeds are nudged, never the fixed clonal row or fitted CCFs.
     return np.clip(centers, 1e-4, 1.-1e-4)
 
 
 class _PilotGeometry:
     def __init__(self, model):
-        self.points = model.pilots
         self.observed = model.observed
         self.pooled = model.pooled_pilots
-        if (self.points.shape != (model.n, model.r) or self.pooled.shape != (model.r,)
-                or not np.array_equal(np.isfinite(self.points), self.observed)
+        if (model.pilots.shape != (model.n, model.r) or self.pooled.shape != (model.r,)
+                or not np.array_equal(np.isfinite(model.pilots), self.observed)
                 or not self.observed.any(axis=1).all() or not np.isfinite(self.pooled).all()):
             raise ValueError('Pilot geometry requires finite observed pilots and a finite pooled fallback')
-        self.values = np.where(self.observed, self.points, 0.)
+        self.values = np.where(self.observed, model.pilots, 0.)
         self.counts = self.observed.sum(axis=1)
 
-    def center(self, rows, fallback=None):
-        fallback = self.pooled if fallback is None else fallback
+    def center(self, rows):
         count = self.observed[rows].sum(axis=0)
         return np.divide(self.values[rows].sum(axis=0), count,
-                         out=np.array(fallback, dtype=float, copy=True), where=count > 0)
+                         out=self.pooled.copy(), where=count > 0)
 
     def distance(self, center, rows=slice(None)):
         return (np.where(self.observed[rows], (self.values[rows]-center)**2, 0.).sum(axis=1)
                 / self.counts[rows])
 
-    def split(self, rows, *, median=False):
+    def split(self, rows):
         """Split on observed coordinates, assigning missing rows by other coordinates."""
         best = None
-        for r in range(self.points.shape[1]):
+        for r in range(self.values.shape[1]):
             seen = rows[self.observed[rows, r]]
             if len(seen) < 2:
                 continue
-            ordered = seen[np.argsort(self.points[seen, r], kind='stable')]
-            gaps = np.diff(self.points[ordered, r])
-            gap = float(gaps.max())
+            ordered = seen[np.argsort(self.values[seen, r], kind='stable')]
+            gaps = np.diff(self.values[ordered, r])
+            cut = int(gaps.argmax()) + 1
+            gap = float(gaps[cut - 1])
             if gap == 0.:
                 continue
-            cut = len(ordered)//2 if median else int(gaps.argmax())+1
-            # In the median variation, do not split identical coordinates if
-            # another boundary is available. IDs already break ordering ties.
-            if median and gaps[cut-1] == 0.:
-                boundaries = np.flatnonzero(gaps > 0)+1
-                cut = int(boundaries[np.argmin(abs(boundaries-cut))])
             key = (-gap, -min(cut, len(ordered)-cut), r)
             if best is None or key < best[0]:
                 best = key, ordered[:cut], ordered[cut:], r
@@ -85,270 +112,165 @@ class _PilotGeometry:
 
     def seed_families(self, maximum):
         """Increment the two families without an N by N distance matrix."""
-        yield np.empty((0, len(self.pooled))), np.empty((0, len(self.pooled)))
-        selected, distances = [], None
-        available = np.ones(len(self.points), dtype=bool)
-        groups = [np.arange(len(self.points))]
+        selected = []
+        distances = np.full(len(self.values), np.inf)
+        row = self.distance(self.pooled).argmin()
+        groups = [np.arange(len(self.values))]
         group_centers = [self.center(groups[0])]
         for k in range(1, maximum+1):
-            row = (int(self.distance(self.pooled).argmin()) if distances is None
-                   else int(np.argmax(np.where(available, distances, -np.inf))))
-            available[row] = False
             point = np.where(self.observed[row], self.values[row], self.pooled)
             selected.append(point)
-            dist = self.distance(point)
-            distances = dist if distances is None else np.minimum(distances, dist)
+            np.minimum(distances, self.distance(point), out=distances)
+            distances[row] = -np.inf  # Selected rows stay ineligible even on exact ties.
+            row = distances.argmax()
             if k > 1:
                 j = min((i for i, group in enumerate(groups) if len(group) > 1), key=lambda i: (
                     -float(self.distance(group_centers[i], groups[i]).sum()), -len(groups[i]), int(groups[i][0])))
                 left, right = self.split(groups[j])
-                groups[j] = left
+                groups[j], group_centers[j] = left, self.center(left)
                 groups.append(right)
-                group_centers[j] = self.center(left)
                 group_centers.append(self.center(right))
             yield _interior(selected), _interior(group_centers)
 
 
-def _key(template, centers, weights):
-    """Permuting free components does not create a distinct starting model."""
-    return (tuple(template), tuple(map(float, weights[:len(template)])),
-            tuple(sorted((tuple(map(float, row)), float(w))
-                         for row, w in zip(centers, weights[len(template):]))))
+def _starts(previous, current):
+    seen = set()
+    for mode, pair in (("prepend", previous), ("replace", current)):
+        for family, free in zip(("farthest", "split"), pair):
+            if mode == "replace":
+                nearest = np.argmin(np.sum((free - 1.)**2, axis=1))
+                free = np.delete(free, nearest, axis=0)
+            key = tuple(sorted(map(tuple, free)))
+            if key not in seen:
+                seen.add(key)
+                yield f"{mode}_{family}", full_centers(free)
 
 
-def _proposals(model, geometry, parent, family, capacity):
-    template, centers, weights = parent.template, parent.centers, parent.weights
-    c, q = len(template), len(centers)
-    fixed, free = weights[:c], weights[c:]
-    can_grow = parent.biological_count < capacity
-
-    def start(new_centers, new_free, new_template=template, new_fixed=fixed):
-        return _Start(new_template, np.asarray(new_centers).reshape(-1, model.r), np.r_[new_fixed, new_free])
-
-    if family == 'template':
-        if c and q:
-            yield start(centers, free, (), [])
-        elif not c and can_grow:
-            yield start(centers, free, ('C',), [min(.05, 1./(q+1))])
-        return
-    if family == 'promotion':
-        nearest = np.argsort(np.sum((centers-1.)**2, axis=1), kind='stable')
-        for i in nearest:
-            keep = np.arange(q) != i
-            yield start(centers[keep], free[keep], ('C',), [free[i]+(fixed[0] if c else 0.)])
-        return
-
-    def merged(first, second):
-        total = free[first]+free[second]
-        return ((free[first]*centers[first]+free[second]*centers[second])/total, total)
-
-    if family == 'merge':
-        for i, j in combinations(range(q), 2):
-            value, mass = centers.copy(), free.copy()
-            value[i], mass[i] = merged(i, j)
-            keep = np.arange(q) != j
-            yield start(value[keep], mass[keep])
-        return
-    if family == 'birth':
-        if not can_grow:
-            return
-        original = model.log_columns(template, centers)+np.log(weights)[None, :]
-        log_g = logsumexp(original, axis=1)
-        # Use a bounded shortlist; likelihood-ranking every raw mutation
-        # vector against every observation would require N squared work.
-        depth = model.depth.sum(axis=1)
-        poor = np.argsort(log_g/depth, kind='stable')[:16]
-        pool = np.vstack((geometry.pooled, np.where(geometry.observed[poor], geometry.values[poor], geometry.pooled)))
-        pool = _interior(pool)
-        _, first = np.unique(pool, return_index=True, axis=0)
-        pool = pool[np.sort(first)]
-        # log mean_i(S_i/g_i) is monotone in D = sum_i(S_i/g_i - 1)
-        # and does not overflow for extreme directional likelihood gains.
-        ratio = logsumexp(model.log_columns((), pool)-log_g[:, None], axis=0)-np.log(model.n)
-        for i in np.argsort(-ratio, kind='stable'):
-            mass = min(.1, 1./(q+c+1))
-            yield start(np.vstack((centers, pool[i])), np.r_[(1.-mass)*free, mass],
-                        template, (1.-mass)*fixed)
-        return
-
-    if (family == 'split' and (not can_grow or not q)) or (family == 'split_merge' and q < 3) or (family == 'transfer' and q < 2):
-        return
-    labels = np.argmax(parent.responsibilities, axis=1)-c
-    members = [np.flatnonzero(labels == i) for i in range(q)]
-    if family == 'transfer':
-        columns = model.log_columns((), centers)
-        for source, rows in enumerate(members):
-            if len(rows) < 2:
-                continue
-            for target in range(q):
-                if source == target:
-                    continue
-                # The source column is finite for all its MAP members.
-                advantage = columns[rows, target]-columns[rows, source]
-                ordered = rows[np.argsort(-advantage, kind='stable')]
-                for count in sorted({1, len(rows)//2}):
-                    if not np.isfinite(columns[ordered[count-1], target]):
-                        continue
-                    value = centers.copy()
-                    value[source] = _interior(geometry.center(ordered[count:], centers[source]))
-                    value[target] = _interior(geometry.center(np.r_[members[target], ordered[:count]], centers[target]))
-                    yield start(value, free)
-        return
-
-    for source, rows in enumerate(members):
-        if len(rows) < 2:
-            continue
-        for median in (False, True):
-            left, right = geometry.split(rows, median=median)
-            a, b = _interior(geometry.center(left, centers[source])), _interior(geometry.center(right, centers[source]))
-            if np.array_equal(a, b):
-                continue
-            value, mass = np.vstack((centers, b)), np.r_[free, free[source]*len(right)/len(rows)]
-            value[source] = a
-            mass[source] -= mass[-1]
-            if family == 'split':
-                yield start(value, mass)
-                continue
-            for i, j in combinations((k for k in range(q) if k != source), 2):
-                combined, combined_mass = value.copy(), mass.copy()
-                combined[i], combined_mass[i] = merged(i, j)
-                keep = np.arange(q+1) != j
-                yield start(combined[keep], combined_mass[keep])
+def _canonical_labels(labels, k):
+    # First mutation ID per free group; label zero never moves.
+    first = np.full(k, len(labels))
+    np.minimum.at(first, labels, np.arange(len(labels)))
+    inverse = np.zeros(k, dtype=int)
+    inverse[1 + np.argsort(first[1:])] = np.arange(1, k)
+    return inverse[labels]
 
 
-def search(model, *, max_clusters, proposal_budget=32,
-           progress_callback=None, max_iterations=2000, gradient_tolerance=1e-5):
-    """Try every biological count before bounded optional proposals."""
-    if (isinstance(max_clusters, bool) or not isinstance(max_clusters, Integral) or max_clusters < 1
-            or isinstance(proposal_budget, bool) or not isinstance(proposal_budget, Integral) or proposal_budget < 0):
-        raise ValueError('Search requires a positive cluster capacity and a nonnegative proposal budget')
-    if progress_callback is not None and not callable(progress_callback):
-        raise TypeError('progress_callback must be callable or None')
-    if min(model.n, model.r) < 1:
-        raise ValueError('Search needs at least one informative mutation and region')
-    capacity = min(model.n, int(max_clusters))
-    templates = ((), ('C',))
-    geometry = _PilotGeometry(model)
-    seen, failures, attempts, skipped = {}, [], Counter(), Counter()
-    bank, accepted = {}, 0
-    best = None
-    families = ('birth', 'split', 'merge', 'transfer', 'split_merge', 'template', 'promotion')
-    agenda = {name: deque() for name in families}
-
-    def fit_key(fit):
-        return _key(fit.template, fit.centers, fit.weights)
-
-    def rank(fit):
-        return fit.bic, fit_key(fit)
-
-    def account(fit):
-        nonlocal best, accepted
-        if fit.biological_count > capacity or not np.isfinite(fit.bic):
-            raise ValueError('Numerically accepted state exceeds the search contract')
-        accepted += 1
-        if best is None or rank(fit) < rank(best):
-            best = fit
-        # Compact frontier: keep the best state per structural stratum. The
-        # BIC of every qualified fit was compared before retaining the frontier.
-        stratum = (fit.biological_count, fit.template)
-        if stratum not in bank or rank(fit) < rank(bank[stratum]):
-            bank[stratum] = fit
-            return True
-        return False
-
-    def emit(record):
-        if progress_callback is not None:
-            progress_callback(dict(operation='clonal_mixture_search', **record,
-                                   best_bic=None if best is None else float(best.bic)))
-
-    def admit(seed, family, phase, *, bio_count=None):
-        centers = np.asarray(seed.centers, dtype=float)
-        if not centers.size:
-            centers = centers.reshape(0, model.r)
-        template = tuple(seed.template)
-        if (centers.ndim != 2 or centers.shape[1] != model.r
-                or len(centers)+bool(template)>capacity or (not len(centers) and not template)):
-            raise ValueError('Seed center dimensions or biological capacity are invalid')
-        q = len(centers)+len(template)
-        weights = np.full(q, 1./q) if seed.weights is None else np.asarray(seed.weights, dtype=float)
-        if (weights.shape != (q,) or not np.isfinite(weights).all()
-                or np.any(weights < 0.) or not weights.sum() > 0.):
-            raise ValueError('Seed weights must be finite and nonnegative with positive total mass')
-        weights = weights/weights.sum()
-        key = _key(template, centers, weights)
-        if key in seen:
-            skipped[family] += 1
-            return seen[key], False, None
-        record = dict(family=family, phase=phase, template=list(template), free_count=len(centers),
-                      requested_biological_count=len(centers)+bool(template) if bio_count is None else bio_count)
-        attempts[family] += 1
+def _partitions(model, k, starts, levels, details):
+    if k == 1:
         try:
-            fit = fit_start(model, template, centers, weights, max_iterations=max_iterations,
-                            gradient_tolerance=gradient_tolerance)
-        except MixtureConvergenceError as exc:
-            seen[key] = False
-            failure = dict(record, status='failed', reason=str(exc))
-            if len(failures) < 8:
-                failures.append(failure)
-            emit(failure)
-            return False, True, None
-        seen[key] = True
-        advancing = account(fit)
-        emit(dict(record, status='accepted', bic=float(fit.bic), active_template=list(fit.template),
-                  active_biological_count=fit.biological_count))
-        return True, True, fit if advancing else None
+            part = refit_partition(model, np.zeros(model.n, dtype=int), 1,
+                                   diagnostics=dict(forced_clonal=False, sweeps=()))
+        except InfeasiblePartition as exc:
+            details.append(dict(start="analytic", status="infeasible", reason=str(exc)))
+            return
+        details.append(dict(start="analytic", status="completed"))
+        yield "analytic", part
+        return
 
-    # A free-count start is built once and evaluated with and without C.
-    coverage = {}
-    for free_count, seeds in enumerate(geometry.seed_families(capacity)):
-        for template in templates:
-            biological = free_count+bool(template)
-            if not 1 <= biological <= capacity:
+    distinct = {}
+    for name, centers in starts:
+        record = dict(start=name)
+        details.append(record)
+        try:
+            labels, q, diagnostics = fit_distance_set(model, centers, levels)
+        except (InfeasiblePartition, DistanceConvergenceError) as exc:
+            record.update(status="infeasible" if isinstance(exc, InfeasiblePartition)
+                          else "nonconverged", reason=str(exc))
+            continue
+        labels = _canonical_labels(labels, k)
+        record.update(status="completed", terminal_objective=q, **diagnostics)
+        key = labels.tobytes()
+        if key in distinct:
+            old_q, _, _, old_record = distinct[key]
+            if q >= old_q:
+                record.update(status="duplicate", duplicate_of=old_record["start"])
                 continue
-            for family, centers in zip(('farthest_point', 'recursive_split'), seeds):
-                result, _, _ = admit(_Start(template, centers), family, 'mandatory', bio_count=biological)
-                coverage[biological] = coverage.get(biological, True) and result
-    covered = {k for k, ok in coverage.items() if ok}
+            old_record.update(status="duplicate", duplicate_of=name)
+        distinct[key] = q, labels, diagnostics, record
+
+    for q, labels, diagnostics, record in distinct.values():
+        try:
+            part = refit_partition(model, labels, k, q, diagnostics)
+        except CollapsedPartition as exc:
+            record.update(status="collapsed", reason=str(exc))
+        except InfeasiblePartition as exc:
+            record.update(status="infeasible", reason=str(exc))
+        else:
+            yield record["start"], part
+
+
+def _evaluate_order(model, k, starts, levels, options):
+    details = []
+    parts = list(_partitions(model, k, starts, levels, details))
+    summary = dict(k=k, starts=details, distinct_partitions=len(parts), valid_fits=0,
+                   selected=False, bic=None, unavailable_reason=None, score_attempts=[])
+    if not parts:
+        summary["unavailable_reason"] = "No valid occupied partition"
+        return None, None, summary
+
+    # Choose the labels before scoring ANY start. The best likelihood can
+    # originate from a different start, or this hard winner's score can collapse.
+    name, output = min(parts, key=lambda p: (p[1].terminal_objective, p[1].labels.tobytes()))
+    summary.update(partition_start=name, terminal_objective=output.terminal_objective,
+                   clonal_size=int(output.counts[0]), **output.diagnostics)
+    best = None
+    for name, part in parts:
+        record = dict(start=name)
+        summary["score_attempts"].append(record)
+        try:
+            score = score_order(model, part, **options)
+        except MixtureConvergenceError as exc:
+            record.update(status="collapsed" if isinstance(exc, CollapsedOrder)
+                          else "nonconverged", reason=str(exc))
+            continue
+        summary["valid_fits"] += 1
+        record.update(status="qualified", log_likelihood=score.log_likelihood)
+        if best is None or score.log_likelihood > best.log_likelihood:
+            best = score
+            summary.update(score_start=name, log_likelihood=score.log_likelihood,
+                           df=score.df, bic=score.bic, clonal_weight=score.clonal_weight)
     if best is None:
-        raise MixtureConvergenceError(f'No numerically qualified mixture start; failures: {failures}')
+        summary["unavailable_reason"] = "No qualified fixed-C likelihood fit"
+    return output, best, summary
 
-    def schedule(parent):
-        for family, queue in agenda.items():
-            queue.append((parent, _proposals(model, geometry, parent, family, capacity)))
 
-    # Round-robin by operator AND distinct parent. Improving offspring can
-    # spawn more proposals; overrepresented K or operators cannot monopolize
-    # the budget merely by generating more duplicate starts.
-    proposal_attempts = 0
-    if proposal_budget:
-        for fit in sorted(bank.values(), key=rank):
-            schedule(fit)
-        while proposal_attempts < proposal_budget and any(agenda.values()):
-            for family, queue in agenda.items():
-                if proposal_attempts == proposal_budget:
-                    break
-                while queue:
-                    parent, iterator = queue.popleft()
-                    if bank.get((parent.biological_count, parent.template)) is not parent:
-                        continue
-                    seed = next(iterator, None)
-                    if seed is None:
-                        continue
-                    queue.append((parent, iterator))
-                    _, attempted, result = admit(seed, family, 'optional')
-                    if not attempted:  # Exact duplicate: no numerical work spent.
-                        continue
-                    proposal_attempts += 1
-                    if result is not None:
-                        schedule(result)
-                    break
+def search(model, *, max_clusters, progress_callback=None, max_iterations=2000,
+           gradient_tolerance=1e-5):
+    """Compare all qualified orders. Neither the starts nor BIC guarantee a global optimum."""
+    if isinstance(max_clusters, bool) or not isinstance(max_clusters, Integral) or max_clusters < 1:
+        raise ValueError("Search requires a positive cluster capacity")
+    if progress_callback is not None and not callable(progress_callback):
+        raise TypeError("progress_callback must be callable or None")
+    if min(model.n, model.r) < 1 or not np.isfinite(model.log_clonal).any():
+        raise InfeasiblePartition("No mutation has finite clonal evidence")
+    capacity = min(model.n, int(max_clusters))
+    levels = penalty_schedule(model) if capacity > 1 else ()
+    options = dict(max_iterations=max_iterations, gradient_tolerance=gradient_tolerance)
+    families = _PilotGeometry(model).seed_families(capacity)
+    previous = winner = best = None
+    orders = []
+    for k, current in enumerate(families, 1):
+        starts = () if k == 1 else _starts(previous, current)
+        part, score, row = _evaluate_order(model, k, starts, levels, options)
+        previous = current
+        orders.append(row)
+        if score is not None and (best is None or score.bic < best.bic):
+            winner, best = part, score  # Strict comparison favors smaller K on ties.
+        if progress_callback is not None:
+            progress_callback(dict(operation="distance_set_order", k=k, bic=row["bic"],
+                                   valid_fits=row["valid_fits"], unavailable_reason=row["unavailable_reason"],
+                                   best_bic=None if best is None else best.bic))
 
-    return SearchResult(best, dict(requested_capacity=int(max_clusters), biological_capacity=capacity,
-        templates=[list(template) for template in templates],
-        mandatory_attempts=attempts['farthest_point']+attempts['recursive_split'],
-        covered_counts=sorted(covered), incomplete_counts=sorted(set(range(1, capacity+1))-covered),
-        proposal_budget=int(proposal_budget),
-        proposal_attempts=proposal_attempts, attempts_by_family=dict(attempts), duplicates_by_family=dict(skipped),
-        qualified_attempts=accepted, frontier_strata=len(bank), failure_examples=failures,
-        selected_bic=float(best.bic), selected_biological_count=best.biological_count,
-        exhaustive_search=False, global_optimality_claimed=False))
+    if best is None:
+        reasons = sorted({entry["reason"] for row in orders
+                          for entry in row["starts"] + row["score_attempts"] if "reason" in entry})
+        raise MixtureConvergenceError(f"No qualified occupied clonal order: {reasons}")
+    orders[best.k - 1]["selected"] = True
+    covered = [row["k"] for row in orders if row["valid_fits"]]
+    diagnostics = dict(requested_capacity=int(max_clusters), biological_capacity=capacity,
+                       penalties=levels, orders=orders, covered_counts=covered,
+                       incomplete_counts=[row["k"] for row in orders if not row["valid_fits"]],
+                       mandatory_clonal=True, forced_all_clonal=capacity > 1 and covered == [1],
+                       selected_bic=best.bic, selected_biological_count=best.k,
+                       global_optimality_claimed=False)
+    return SearchResult(winner, best, freeze_record(diagnostics))
