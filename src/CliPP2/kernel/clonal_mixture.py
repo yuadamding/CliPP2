@@ -8,39 +8,35 @@ from scipy.optimize import brentq, minimize
 from scipy.special import gammaln, logsumexp, xlog1py, xlogy
 
 from ..config import DEFAULT_DEVICE, validate_device
-from ..io.data import TumorData, freeze_record, readonly_array
+from ..io.data import TumorData, readonly_array
 from .scoring import WeightConvergenceError, fit_mixture_weights
+
+_ENDPOINT_EPS = 4. * np.finfo(float).eps
 
 
 class MixtureConvergenceError(RuntimeError):
     """A candidate could not be qualified for the fitted criterion."""
 
 
-@dataclass(frozen=True)
-class ClonalFit:
-    """Active terms: the optional clonal component, then distinct free centers."""
+class CollapsedOrder(MixtureConvergenceError):
+    """The scored mixture no longer has the requested fixed-C order."""
 
-    template: tuple
-    centers: np.ndarray
-    weights: np.ndarray
+
+@dataclass(frozen=True, slots=True)
+class OrderScore:
+    """Only the order score, never the auxiliary memberships or centers."""
+
+    k: int
     log_likelihood: float
+    df: int
     bic: float
-    responsibilities: np.ndarray
-    diagnostics: object
+    clonal_weight: float
 
-    def __post_init__(self):
-        for name in ("centers", "weights", "responsibilities"):
-            object.__setattr__(self, name, readonly_array(getattr(self, name), dtype=float))
-        object.__setattr__(self, "template", tuple(self.template))
-        object.__setattr__(self, "diagnostics", freeze_record(self.diagnostics))
 
-    @property
-    def biological_count(self):
-        return len(self.centers) + bool(self.template)
-
-    @property
-    def degrees_of_freedom(self):
-        return self.centers.size + len(self.weights) - 1
+def _equivalent(before, after):
+    # Log probabilities include several rounded logarithms and products.
+    return (math.isfinite(before) and math.isfinite(after)
+            and abs(before - after) <= 16. * np.finfo(float).eps * (1. + abs(before)))
 
 
 def _fixed_multiplicity_coordinate(alt_mass, slopes, ref_mass):
@@ -52,18 +48,28 @@ def _fixed_multiplicity_coordinate(alt_mass, slopes, ref_mass):
     if not len(slopes):
         return 1.
     if len(slopes) == 1:
-        return min(1., float(alt_mass / (slopes[0] * (alt_mass + ref_mass[0]))))
-    coefficients = slopes * ref_mass
+        c = min(1., float(alt_mass / (slopes[0] * (alt_mass + ref_mass[0]))))
+    else:
+        coefficients = slopes * ref_mass
 
-    def score(center):
-        denom = 1. - slopes * center
-        if np.any(denom <= 0):
-            return -np.inf
-        return alt_mass - center * float(np.sum(coefficients / denom))
+        def score(center):
+            denom = 1. - slopes * center
+            if np.any(denom <= 0):
+                return -np.inf
+            return alt_mass - center * float(np.sum(coefficients / denom))
 
-    if score(1.) >= 0:
-        return 1.
-    return float(brentq(score, 0., 1., xtol=1e-15))
+        if score(1.) >= 0:
+            return 1.
+        c = float(brentq(score, 0., 1., xtol=1e-15))
+    # A true unit optimum can round just inside the box. Check its conditional
+    # likelihood, not biological proximity; positive ALT already rules out zero.
+    if c >= 1. - _ENDPOINT_EPS and np.any(slopes == 1.):
+        return min(c, math.nextafter(1., 0.))
+    if 1. - _ENDPOINT_EPS <= c < 1.:
+        ll = alt_mass * math.log(c) + ref_mass @ np.log1p(-slopes * c)
+        if _equivalent(ll, ref_mass @ np.log1p(-slopes)):
+            return 1.
+    return c
 
 
 class ClonalModel:
@@ -151,36 +157,10 @@ class ClonalModel:
         p = np.minimum(1., self.scaling * center)
         return self.constants + xlogy(self.alt, p) + xlog1py(self.ref, -p)
 
-    def log_columns(self, template, centers):
-        columns = [self.log_clonal] if _template(template) else []
+    def log_columns(self, centers):
+        columns = [self.log_clonal]
         columns.extend(self.regional_columns(center).sum(axis=1) for center in centers)
-        if not columns:
-            raise ValueError("A mixture needs at least one component")
         return np.column_stack(columns)
-
-
-def _template(template):
-    template = tuple(template)
-    if template not in ((), ("C",)):
-        raise ValueError("Expected clonal template () or ('C',)")
-    return template
-
-
-def _canonical(model, template, centers, weights, *, promote):
-    clonal = weights[0] if template else None
-    free = {}
-    for center, w in zip(centers, weights[len(template):]):
-        if promote and np.all(center == 1.):
-            clonal = w if clonal is None else clonal + w
-        else:
-            key = tuple(center)
-            free[key] = free.get(key, 0.) + w
-    template = () if clonal is None else ("C",)
-    # Lexicographic sorting gives stable keys across equivalent starts.
-    ordered = sorted(free)
-    centers = np.asarray(ordered).reshape(-1, model.r)
-    weights = np.array(([clonal] if template else []) + [free[key] for key in ordered])
-    return template, centers, weights / weights.sum()
 
 
 @dataclass
@@ -191,31 +171,30 @@ class _Evaluation:
     log_likelihood: float
     rows: np.ndarray
     posterior: np.ndarray
-    weight_fit: dict | None
+    optimized: bool
 
 
-def _evaluate(model, template, centers, weights, *, optimize=True, columns=None):
+def _evaluate(model, centers, weights, *, optimize=True, columns=None):
     if columns is None:
-        columns = model.log_columns(template, centers)
+        columns = model.log_columns(centers)
     if not np.isfinite(columns).any(axis=1).all():
         raise MixtureConvergenceError("Mixture cannot explain every informative mutation")
-    fit = fit_mixture_weights(columns, weights) if optimize else None
-    weights = fit["cluster_weights"] if fit is not None else weights / weights.sum()
+    weights = fit_mixture_weights(columns, weights)["cluster_weights"] if optimize else weights / weights.sum()
     with np.errstate(divide="ignore"):
         joint = columns + np.log(weights)
     rows = logsumexp(joint, axis=1)
     if not np.isfinite(rows).all():
         raise MixtureConvergenceError("Active mixture terms leave a mutation unexplained")
     return _Evaluation(centers, columns, weights, float(rows.sum()), rows,
-                       np.exp(joint - rows[:, None]), fit)
+                       np.exp(joint - rows[:, None]), optimize)
 
 
-def center_gradient(model, template, state):
+def center_gradient(model, state):
     """Signed raw binomial derivatives, including finite one-sided derivatives at 0/1."""
     grad = np.zeros_like(state.centers)
     alt, ref, a = model.alt, model.ref, model.scaling
     for k, center in enumerate(state.centers):
-        weight = state.weights[len(template)+k]
+        weight = state.weights[1+k]
         if not weight:
             continue
         p = np.minimum(1., a*center)
@@ -237,16 +216,16 @@ def center_gradient(model, template, state):
     return grad, float(np.max(np.abs(projected), initial=0.) / (1. + model.n))
 
 
-def _em(model, template, state):
+def _em(model, state):
     new = state.centers.copy()
     for k in range(len(new)):
-        posterior = state.posterior[:, len(template)+k]
+        posterior = state.posterior[:, 1+k]
         for r in range(model.r):
             new[k, r] = model.coordinate_mle(r, posterior, state.centers[k, r])
     return new
 
 
-def _rescue(model, template, state, iterations, tolerance):
+def _rescue(model, state, iterations, tolerance):
     """Bounded ascent of the actual center likelihood, then a full weight solve."""
     best = state
     shape = state.centers.shape
@@ -254,117 +233,115 @@ def _rescue(model, template, state, iterations, tolerance):
     def objective(vector):
         nonlocal best
         try:
-            trial = _evaluate(model, template, vector.reshape(shape), state.weights, optimize=False)
+            trial = _evaluate(model, vector.reshape(shape), state.weights, optimize=False)
         except MixtureConvergenceError:
             return np.inf, np.zeros_like(vector)
         if trial.log_likelihood >= best.log_likelihood:
             best = trial
-        return -trial.log_likelihood / (1.+model.n), -center_gradient(model, template, trial)[0].ravel() / (1.+model.n)
+        return -trial.log_likelihood / (1.+model.n), -center_gradient(model, trial)[0].ravel() / (1.+model.n)
 
     minimize(objective, state.centers.ravel(), jac=True, method="L-BFGS-B",
              bounds=[(0., 1.)]*state.centers.size,
              options={"maxiter": iterations, "ftol": 1e-15, "gtol": tolerance, "maxls": 32})
-    return _evaluate(model, template, best.centers, state.weights, columns=best.columns)
+    return _evaluate(model, best.centers, state.weights, columns=best.columns)
 
 
-def _refine(model, template, state, maximum, tolerance):
+def _refine(model, state, maximum, tolerance):
     for iteration in range(maximum + 1):
-        gradient, residual = center_gradient(model, template, state)
+        gradient, residual = center_gradient(model, state)
         # A coordinate infinitesimally inside its active face may have an
         # outward derivative while the objective is already rounded to its
         # boundary value. Evaluate that exact face, not a relaxed KKT gate.
-        epsilon = 4.*np.finfo(float).eps
+        epsilon = _ENDPOINT_EPS
         near_lower = (state.centers > 0.) & (state.centers <= epsilon) & (gradient < 0.)
         near_upper = (state.centers < 1.) & (state.centers >= 1.-epsilon) & (gradient > 0.)
         if near_lower.any() or near_upper.any():
             centers = np.where(near_lower, 0., np.where(near_upper, 1., state.centers))
-            trial = _evaluate(model, template, centers, state.weights,
-                              optimize=state.weight_fit is not None)
+            trial = _evaluate(model, centers, state.weights, optimize=state.optimized)
             roundoff = epsilon * (1. + abs(state.log_likelihood))
             if trial.log_likelihood >= state.log_likelihood - roundoff:
                 state = trial
-                _, residual = center_gradient(model, template, state)
+                _, residual = center_gradient(model, state)
         if residual <= tolerance:
-            if state.weight_fit is None:
-                state = _evaluate(model, template, state.centers, state.weights, columns=state.columns)
-                _, residual = center_gradient(model, template, state)
+            if not state.optimized:
+                state = _evaluate(model, state.centers, state.weights, columns=state.columns)
+                _, residual = center_gradient(model, state)
             if residual <= tolerance:
-                return state, residual, iteration
+                return state
         if iteration == maximum:
             break
         new = None
         if iteration % 8 != 7:
-            centers = _em(model, template, state)
-            new = _evaluate(model, template, centers, state.posterior.mean(axis=0),
-                            optimize=False)
+            centers = _em(model, state)
+            new = _evaluate(model, centers, state.posterior.mean(axis=0), optimize=False)
         if new is None or new.log_likelihood <= state.log_likelihood + 1e-10:
-            new = _rescue(model, template, state, min(32, maximum-iteration), tolerance)
+            new = _rescue(model, state, min(32, maximum-iteration), tolerance)
         if new.log_likelihood >= state.log_likelihood:
             state = new
     raise MixtureConvergenceError(f"Free centers failed projected stationarity: residual={residual:.3g}")
 
 
-def fit_start(model, template, centers, weights=None, *, max_iterations=2000, gradient_tolerance=1e-5):
-    """Fit one seed, keeping all permitted terms for its weight qualification."""
-    template = _template(template)
-    centers = np.asarray(centers, dtype=float)
-    if not centers.size:
-        centers = centers.reshape(0, model.r)
-    if (centers.ndim != 2 or centers.shape[1] != model.r or not np.isfinite(centers).all()
-            or np.any((centers < 0.) | (centers > 1.))):
-        raise ValueError("Initial free centers must be finite K by R CCFs in [0, 1]")
+def _check_distinct(model, state):
+    # Only machine-distance endpoint differences may stand for the same
+    # component. Verify a proposed merge at the fitted weights, without ever
+    # using the reduced-order fit to score the original K.
+    seen = {(1.,) * model.r: 0}
+    exact = set(seen)
+    for j, center in enumerate(state.centers, 1):
+        if tuple(center) in exact:
+            raise CollapsedOrder("Duplicate free or fixed clonal center")
+        exact.add(tuple(center))
+        rounded = np.where(center <= _ENDPOINT_EPS, 0.,
+                           np.where(center >= 1. - _ENDPOINT_EPS, 1., center))
+        i = seen.setdefault(tuple(rounded), j)
+        if i == j:
+            continue
+        logs = np.log(state.weights)
+        joint = state.columns + logs
+        joint[:, j] = state.columns[:, i] + logs[j]
+        if _equivalent(state.log_likelihood, logsumexp(joint, axis=1).sum()):
+            raise CollapsedOrder("Duplicate free or fixed clonal center")
+
+
+def fit_order_score(model, free_centers, initial_weights, *, max_iterations=2000, gradient_tolerance=1e-5):
+    """Score one fixed-clonal K>1 start, with no effect on the hard partition."""
+    centers = np.asarray(free_centers, dtype=float)
+    if (centers.ndim != 2 or not len(centers) or centers.shape[1] != model.r
+            or not np.isfinite(centers).all() or np.any((centers < 0.) | (centers > 1.))):
+        raise ValueError("Initial free centers must be finite (K-1) by R CCFs in [0, 1]")
     if (type(max_iterations) is not int or max_iterations < 1
             or not np.isfinite(gradient_tolerance) or gradient_tolerance <= 0.):
         raise ValueError("Positive mixture iteration limit and gradient tolerance required")
-    k = len(template) + len(centers)
-    if k == 0:
-        raise ValueError("Cannot fit the empty mixture")
-    weights = np.full(k, 1./k) if weights is None else np.asarray(weights, dtype=float)
+    k = 1 + len(centers)
+    weights = np.asarray(initial_weights, dtype=float)
     if (weights.shape != (k,) or not np.isfinite(weights).all() or np.any(weights < 0.)
             or not np.isclose(weights.sum(), 1., atol=1e-12, rtol=0.)):
         raise ValueError("Initial mixture weights must lie on the probability simplex")
-    requested_template = template
-    template, centers, weights = _canonical(model, template, centers, weights, promote=False)
-    interior_restart = False
+    # Preserve deterministic ordering of free seeds and their matching masses.
+    order = np.lexsort(centers.T[::-1])
+    centers = centers[order]
+    weights = weights[np.r_[0, 1 + order]]
+    weights /= weights.sum()
     try:
         try:
-            state = _evaluate(model, template, centers, weights)
+            state = _evaluate(model, centers, weights)
         except MixtureConvergenceError:
-            if not len(centers):
-                raise
-            # A seed at an infeasible face is not a restriction on free CCFs.
-            state = _evaluate(model, template, (centers+.5)/2., weights)
-            interior_restart = True
-        iterations = 0
-        while True:
-            state, residual, steps = _refine(
-                model, template, state, max_iterations-iterations, gradient_tolerance)
-            iterations += steps
-            canonical = _canonical(model, template, state.centers, state.weights,
-                                   promote=True)
-            new_template, new_centers, new_weights = canonical
-            if new_template == template and np.array_equal(new_centers, state.centers):
-                break
-            template = new_template
-            simplified = _evaluate(model, template, new_centers, new_weights)
-            if simplified.log_likelihood < state.log_likelihood - 1e-8:
-                raise MixtureConvergenceError("Exact role canonicalization reduced likelihood")
-            state = simplified
+            # An infeasible seed is not a restriction on free CCFs.
+            state = _evaluate(model, (centers+.5)/2., weights)
+        state = _refine(model, state, max_iterations, gradient_tolerance)
     except WeightConvergenceError as exc:
         raise MixtureConvergenceError(str(exc)) from exc
-    # Zero weights were allowed to enter up to the final weight MLE. Only then
-    # remove them for canonical output and for biological/parameter counting.
-    used = state.weights > 0
-    active_template = tuple(kind for i, kind in enumerate(template) if used[i])
-    active_centers = state.centers[used[len(template):]]
-    active_weights = state.weights[used]
+    # Zero weights may reenter until the final weight MLE.
+    if not np.isfinite(state.weights).all():
+        raise MixtureConvergenceError("Nonfinite mixture weights")
+    if state.weights[0] <= 0.:
+        raise CollapsedOrder("Fixed clonal component lost its weight")
+    if np.any(state.weights[1:] <= 0.):
+        raise CollapsedOrder("Zero-weight free component")
+    _check_distinct(model, state)
+    df = (k - 1) * (model.r + 1)
     ll = state.log_likelihood
-    bic = -2.*ll + (active_centers.size + len(active_weights)-1)*np.log(model.n)
-    posterior = state.posterior if used.all() else state.posterior[:, used]
-    return ClonalFit(active_template, active_centers, active_weights, ll, float(bic), posterior, dict(
-                         requested_template=requested_template, qualified_template=template,
-                         interior_restart=interior_restart, iterations=iterations,
-                         projected_gradient_residual=residual,
-                         gradient_tolerance=gradient_tolerance, global_optimality_claimed=False,
-                         weight_optimality_gap=state.weight_fit["weight_optimality_gap"],
-                         weight_active_score_gap=state.weight_fit["weight_active_score_gap"]))
+    bic = -2.*ll + df*np.log(model.n)
+    if not np.isfinite(bic):
+        raise MixtureConvergenceError("Nonfinite mixture BIC")
+    return OrderScore(k, ll, df, float(bic), float(state.weights[0]))

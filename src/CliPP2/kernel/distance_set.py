@@ -137,6 +137,21 @@ def update_latent_ccf(model, targets, penalty):
     return x
 
 
+def profiled_costs(model, centers, penalty):
+    """Minimize each observed latent CCF anew for every proposed membership."""
+    i, r = np.nonzero(model.observed)
+    a, f, s = model.alt[i, r], model.ref[i, r], model.scaling[i, r]
+    costs = np.empty((model.n, len(centers)))
+    for j, center in enumerate(centers):
+        target = center[r]
+        x = _latent(a, f, s, target, penalty)
+        p = s * x
+        loss = .5 * penalty * (x - target)**2 - xlogy(a, p) - xlog1py(f, -p)
+        costs[:, j] = np.bincount(i, weights=loss, minlength=model.n)
+    costs[~np.isfinite(model.log_clonal), 0] = np.inf
+    return costs
+
+
 def _free_groups(model, labels, k):
     i, r = np.nonzero(model.observed & (labels[:, None] != 0))
     index = (labels[i] - 1) * model.r + r
@@ -188,7 +203,7 @@ def _occupancy(cost, labels):
                 excess_cost=float(excess.sum()))
 
 
-def fit_distance_set(model, initial_centers, levels=None):
+def fit_distance_set(model, initial_centers, levels=None, *, seen=None):
     """Solve all levels; only a converged final level can supply labels."""
     k = len(initial_centers)
     if (initial_centers.shape != (k, model.r) or k < 1 or not np.all(initial_centers[0] == 1.)
@@ -199,11 +214,18 @@ def fit_distance_set(model, initial_centers, levels=None):
         raise ValueError("Expected a nonempty positive finite penalty schedule")
     cost = squared_distances(model, model.pilots, initial_centers)
     labels = assign_occupied(cost)
+    if seen is not None:
+        # Only identical labels are redundant: permutations can affect ties.
+        key = labels.tobytes()
+        if key in seen:
+            return None
+        seen.add(key)
     initial = _occupancy(cost, labels)
     sweeps = []
+    profile_moves = 0
     mask = model.observed
     rows = np.arange(model.n)
-    for penalty in levels:
+    for level, penalty in enumerate(levels, 1):
         previous = None
         for sweep in range(1, _SETTINGS.sweeps + 1):
             x, centers, residuals = solve_continuous_block(model, labels, k, penalty)
@@ -216,15 +238,24 @@ def fit_distance_set(model, initial_centers, levels=None):
             if previous is not None and objective > previous + _SETTINGS.tolerance * max(1., previous):
                 raise DistanceConvergenceError("Distance-to-set objective increased within a level")
             updated = assign_occupied(cost, labels)
+            if level == len(levels) and np.array_equal(updated, labels):
+                # At large penalties x is pinned to the incumbent. Compare
+                # alternatives after optimizing x, not at its incumbent value.
+                cost = profiled_costs(model, centers, penalty)
+                updated = assign_occupied(cost, labels)
+                previous = float(cost[rows, updated].sum())
+                profile_moves += int(not np.array_equal(updated, labels))
+            else:
+                previous = nll + .5 * penalty * float(cost[rows, updated].sum())
             if np.array_equal(updated, labels):
                 sweeps.append(sweep)
                 break
             labels = updated
-            previous = nll + .5 * penalty * float(cost[rows, labels].sum())
         else:
             raise DistanceConvergenceError(f"Label sweeps exhausted at penalty {penalty:g}")
 
-    diagnostics = dict(initial=initial, sweeps=tuple(sweeps), **residuals, **_occupancy(cost, labels),
+    diagnostics = dict(initial=initial, sweeps=tuple(sweeps), profile_moves=profile_moves,
+                       **residuals, **_occupancy(cost, labels),
                        max_deviation=float(np.max(np.abs(x[mask] - centers[labels][mask]))))
     return labels, objective, diagnostics
 

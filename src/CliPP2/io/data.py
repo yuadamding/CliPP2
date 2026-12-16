@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import InitVar, dataclass, field
+from decimal import Decimal
 from types import MappingProxyType
 
 import numpy as np
@@ -24,6 +25,25 @@ def freeze_record(value):
     if isinstance(value, (list, tuple)):
         return tuple(map(freeze_record, value))
     return readonly_array(value) if isinstance(value, np.ndarray) else value
+
+
+def _regional_calls(alt, depth, major, minor, purity):
+    """Exact ties-to-even calls and CP eligibility for observed positive depths."""
+    # Use the region's canonical decimal purity p/q, not its binary approximation.
+    p, q = Decimal(str(purity)).as_integer_ratio()
+    # Bound every product before using int64; fall back to Python integers.
+    bound = 6 * q * int(depth.max()) * int(major.max())
+    integer = np.int64 if bound < 2**63 else np.frompyfunc(int, 1, 1)
+    alt, depth, major, minor = map(integer, (alt, depth, major, minor))
+    total = major + minor
+    numerator = alt * ((total - 2) * p + 2 * q)
+    denominator = depth * p
+    whole = numerator // denominator
+    twice = 2 * (numerator % denominator)
+    up = (twice > denominator) | ((twice == denominator) & (whole % 2 == 1))
+    calls = np.clip(whole + up, 1, major)
+    # For ALT > 0, 0 < CP <= 1.5 iff (3 * total_CN - 2) * ALT <= 3 * m * depth.
+    return calls, (alt == 0) | ((3 * total - 2) * alt > 3 * calls * depth)
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,36 +112,25 @@ class TumorData:
             if self.count_imputed.any():
                 raise ValueError("Cannot apply a missing-count policy to already imputed reads")
         missing = ~self.count_observed & ~self.input_excluded & (missing_counts == "zero_alt")
+        has_measurement = self.measured.any(axis=1)
+        missing &= has_measurement[:, None]
         if np.any((self.measured | self.count_imputed | missing) & ~self.mapping_genuine):
             raise ValueError("Scientific observations require genuine, unambiguous single-state CN mapping")
         # Preprocessing availability is independent of eligibility and imputation.
         available = self.count_observed & (self.total_counts > 0)
         calls = np.full(shape, np.nan)
-        calls[available] = 1.
-        positive = available & (self.alt_counts > 0)
-        rho = self.purity[positive]
-        total_cn = self.total_cn[positive]
-        denominator = rho * total_cn + 2. * (1. - rho)
-        fraction = self.alt_counts[positive] / self.total_counts[positive]
-        with np.errstate(over="ignore"):
-            copy_scale = denominator / rho
-            saturated = np.isinf(copy_scale)
-            copy_scale[saturated] = denominator[saturated]
-            raw = fraction * copy_scale
-            # At tiny valid purities, scale after multiplication to avoid premature overflow.
-            raw[saturated] /= rho[saturated]
-        calls[positive] = np.clip(np.rint(raw), 1., self.major_cn[positive])
+        failed = np.zeros(shape, dtype=bool)
+        for j in np.flatnonzero(available.any(axis=0)):
+            idx = available[:, j], j
+            calls[idx], failed[idx] = _regional_calls(
+                self.alt_counts[idx], self.total_counts[idx], self.major_cn[idx],
+                self.minor_cn[idx], self.purity[0, j])
         object.__setattr__(self, "fixed_multiplicity", readonly_array(calls))
-
-        # Empirical cellular prevalence, not fitted CCF. Measured ALT=0
-        # has CP=0; a single failing region removes the entire mutation.
-        with np.errstate(divide="ignore", over="ignore"):
-            cp = 2. / (calls[positive] / fraction - total_cn + 2.)
-        failed = available & ~self.input_excluded
-        failed[positive] &= ~((cp > 0.) & (cp <= 1.5))
+        failed &= ~self.input_excluded
         excluded = failed.any(axis=1)
         object.__setattr__(self, "empirical_cp_excluded", readonly_array(excluded))
-        report = dict(self.read_count_report, empirical_cp_excluded_mutations=int(excluded.sum()),
+        report = dict(self.read_count_report, unmeasured_mutations=int((~has_measurement).sum()),
+                      empirical_cp_excluded_mutations=int(excluded.sum()),
                       empirical_cp_failed_pairs=int(failed.sum()))
         if missing_counts is not None:
             missing[excluded] = False
@@ -155,7 +164,9 @@ class TumorData:
 
     @property
     def informative(self):
-        return (self.measured | self.count_imputed) & ~self.empirical_cp_excluded[:, None]
+        measured = self.measured
+        eligible = measured.any(axis=1) & ~self.empirical_cp_excluded
+        return (measured | self.count_imputed) & eligible[:, None]
 
     @property
     def measured(self):

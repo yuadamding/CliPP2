@@ -6,22 +6,11 @@ from numbers import Integral
 import numpy as np
 
 from ..io.data import freeze_record
-from .clonal_mixture import MixtureConvergenceError, fit_start
+from .clonal_mixture import CollapsedOrder, MixtureConvergenceError, OrderScore, fit_order_score
 from .distance_set import (
     CollapsedPartition, DistanceConvergenceError, InfeasiblePartition, Partition,
     fit_distance_set, full_centers, penalty_schedule, refit_partition,
 )
-
-
-@dataclass(frozen=True, slots=True)
-class OrderScore:
-    """Scalar summary only: scoring parameters never enter hard assignments."""
-
-    k: int
-    log_likelihood: float
-    df: int
-    bic: float
-    clonal_weight: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,10 +20,6 @@ class SearchResult:
     diagnostics: Mapping
 
 
-class CollapsedOrder(MixtureConvergenceError):
-    """The scored mixture no longer has the requested fixed-C order."""
-
-
 def score_order(model, partition, **options):
     k = len(partition.counts)
     if k == 1:
@@ -42,20 +27,21 @@ def score_order(model, partition, **options):
         if not np.isfinite(-2. * ll):
             raise MixtureConvergenceError("Nonfinite all-clonal BIC")
         return OrderScore(1, ll, 0, -2. * ll, 1.)
-    fit = fit_start(model, ("C",), partition.free_centers.copy(),
-                    weights=partition.counts / model.n, **options)
-    if not np.isfinite(fit.weights).all():
-        raise MixtureConvergenceError("Nonfinite mixture weights")
-    if fit.template != ("C",) or fit.weights[0] <= 0.:
-        raise CollapsedOrder("Fixed clonal component lost its weight")
-    if fit.biological_count != k or np.any(fit.weights <= 0.):
-        raise CollapsedOrder("Duplicate center or zero-weight free component")
-    df = (k - 1) * (model.r + 1)
-    if fit.degrees_of_freedom != df:
-        raise ValueError("Inconsistent fixed-C parameter count")
-    if not np.isfinite(fit.bic):
-        raise MixtureConvergenceError("Nonfinite mixture BIC")
-    return OrderScore(k, float(fit.log_likelihood), df, float(fit.bic), float(fit.weights[0]))
+    return fit_order_score(model, partition.free_centers.copy(), partition.counts / model.n, **options)
+
+
+def _pilot_centers(model, k):
+    """Independent likelihood seed: farthest first, starting at the clonal center."""
+    free = np.empty((k - 1, model.r))
+    nearest = np.full(model.n, np.inf)
+    center = np.ones(model.r)
+    for j in range(k - 1):
+        delta = np.where(model.observed, model.pilots - center, 0.)
+        np.minimum(nearest, np.sum(delta**2, axis=1), out=nearest)
+        i = nearest.argmax()
+        free[j] = center = np.where(model.observed[i], model.pilots[i], model.pooled_pilots)
+        nearest[i] = -np.inf
+    return free
 
 
 def _interior(centers):
@@ -167,16 +153,20 @@ def _partitions(model, k, starts, levels, details):
         yield "analytic", part
         return
 
-    distinct = {}
+    distinct, seen = {}, set()
     for name, centers in starts:
         record = dict(start=name)
         details.append(record)
         try:
-            labels, q, diagnostics = fit_distance_set(model, centers, levels)
+            solution = fit_distance_set(model, centers, levels, seen=seen)
         except (InfeasiblePartition, DistanceConvergenceError) as exc:
             record.update(status="infeasible" if isinstance(exc, InfeasiblePartition)
                           else "nonconverged", reason=str(exc))
             continue
+        if solution is None:
+            record.update(status="duplicate_initial")
+            continue
+        labels, q, diagnostics = solution
         labels = _canonical_labels(labels, k)
         record.update(status="completed", terminal_objective=q, **diagnostics)
         key = labels.tobytes()
@@ -214,11 +204,16 @@ def _evaluate_order(model, k, starts, levels, options):
     summary.update(partition_start=name, terminal_objective=output.terminal_objective,
                    clonal_size=int(output.counts[0]), **output.diagnostics)
     best = None
-    for name, part in parts:
+    for name, part in (*parts, ("pilot", None)):
+        if part is None and (best is not None or k == 1):
+            break
         record = dict(start=name)
         summary["score_attempts"].append(record)
         try:
-            score = score_order(model, part, **options)
+            if part is None:
+                score = fit_order_score(model, _pilot_centers(model, k), np.full(k, 1./k), **options)
+            else:
+                score = score_order(model, part, **options)
         except MixtureConvergenceError as exc:
             record.update(status="collapsed" if isinstance(exc, CollapsedOrder)
                           else "nonconverged", reason=str(exc))

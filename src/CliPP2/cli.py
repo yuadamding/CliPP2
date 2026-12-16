@@ -43,18 +43,24 @@ def main(argv=None):
     from .workflow import run_workflow
     result = run_workflow(args.input_dir or args.input_file, args.output_dir, config)
     print(f"{result.tumor_id}: fitted {len(result.assignment.mutation_ids)}/{result.input_mutations} mutations; "
+          f"{result.read_counts['unmeasured_mutations']} without measured reads; "
           f"{result.read_counts['empirical_cp_excluded_mutations']} excluded by empirical CP; "
           f"{result.score.k} clusters selected among qualified orders; BIC {result.score.bic:.6g}; "
           f"{result.read_counts['imputed_pairs']} input pairs imputed.")
     for row in result.search_diagnostics["orders"]:
-        if reason := row["unavailable_reason"]:
+        if row["selected"] and row["score_start"] == "pilot":
+            print(f"K={row['k']} qualified only from independent likelihood initialization; "
+                  "labels come from distance-to-set clustering.")
+        elif reason := row["unavailable_reason"]:
             failures = sorted({entry["reason"] for entry in (*row["starts"], *row["score_attempts"])
                                if "reason" in entry})
             print(f"K={row['k']} unavailable: {reason} ({'; '.join(failures)}).")
-    if result.search_diagnostics["forced_all_clonal"]:
-        print("WARNING: Only K=1 qualified. All mutations are clonal by constraint, not independent evidence.")
+    if result.search_diagnostics["biological_capacity"] == 1:
+        print("WARNING: Only K=1 was allowed. Clonality is imposed by the model.")
+    elif result.search_diagnostics["forced_all_clonal"]:
+        print("WARNING: No K>1 qualified. All-clonal output is forced, not evidence against subclones.")
     elif result.partition.diagnostics["forced_clonal"]:
-        print("WARNING: Occupancy forced a clonal assignment at the final distance step.")
+        print("WARNING: Occupancy forced a clonal assignment at the final profiled step.")
 
 
 if __name__ == "__main__":
