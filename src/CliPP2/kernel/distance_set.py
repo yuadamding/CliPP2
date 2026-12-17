@@ -7,7 +7,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.special import xlog1py, xlogy
 
 from ..io.data import freeze_record, readonly_array
-from .clonal_mixture import _equivalent, duplicate_centers, full_centers
+from .clonal_mixture import duplicate_centers, full_centers, negligible_change
 
 
 class InfeasiblePartition(ValueError):
@@ -143,25 +143,13 @@ def profiled_costs(model, centers, penalty):
     return costs
 
 
-def _free_groups(model, labels, k):
-    i, r = np.nonzero(model.observed & (labels[:, None] != 0))
-    index = (labels[i] - 1) * model.r + r
-    return i, r, index, np.bincount(index, minlength=(k - 1) * model.r)
-
-
-def update_free_centers(model, x, labels, k, *, groups=None):
-    i, r, index, counts = _free_groups(model, labels, k) if groups is None else groups
-    sums = np.bincount(index, weights=x[i, r], minlength=len(counts))
-    fallback = np.tile(model.pooled_pilots, k - 1)
-    return np.divide(sums, counts, out=fallback, where=counts > 0).reshape(k - 1, model.r)
-
-
 def solve_continuous_block(model, labels, k, penalty):
     """For each free group-region, bisect sum(t - x_i(t)), a monotone score."""
-    groups = _free_groups(model, labels, k)
-    i, r, group, counts = groups
+    i, r = np.nonzero(model.observed & (labels[:, None] != 0))
+    group = (labels[i] - 1) * model.r + r
     a, f, s = model.alt[i, r], model.ref[i, r], model.scaling[i, r]
-    size = len(counts)
+    size = (k - 1) * model.r
+    counts = np.bincount(group, minlength=size)
     lo, hi = np.zeros(size), np.ones(size)
     for _ in range(_OUTER_STEPS):
         t = .5 * (lo + hi)
@@ -169,18 +157,20 @@ def solve_continuous_block(model, labels, k, penalty):
         score = np.bincount(group, weights=t[group] - latent, minlength=size)
         lo = np.where(score <= 0., t, lo)
         hi = np.where(score >= 0., t, hi)
-    free = np.where(counts, .5 * (lo + hi), np.tile(model.pooled_pilots, k - 1))
+    fallback = np.tile(model.pooled_pilots, k - 1)
+    free = np.where(counts, .5 * (lo + hi), fallback)
     centers = full_centers(free.reshape(k - 1, model.r))
     targets = centers[labels]
     x = update_latent_ccf(model, targets, penalty)
-    means = update_free_centers(model, x, labels, k, groups=groups)
+    sums = np.bincount(group, weights=x[i, r], minlength=size)
+    means = np.divide(sums, counts, out=fallback, where=counts > 0)
     mask = model.observed & (x > 0.) & (x < 1.)
     p = model.scaling[mask] * x[mask]
     residual = (model.depth[mask] * p - model.alt[mask]
                 + penalty * (x[mask] - targets[mask]) * x[mask] * (1. - p))
     return x, centers, dict(
         max_interior_polynomial_residual=float(np.max(np.abs(residual), initial=0.)),
-        max_mean_residual=float(np.max(np.abs(centers[1:] - means), initial=0.)))
+        max_mean_residual=float(np.max(np.abs(free - means), initial=0.)))
 
 
 def _occupancy(cost, labels):
@@ -205,18 +195,18 @@ def fit_distance_set(model, initial_centers, levels=None, *, seen=None):
         raise ValueError("Expected a nonempty positive finite penalty schedule")
     cost = squared_distances(model, model.pilots, initial_centers)
     labels = assign_occupied(cost)
-    if seen is not None:
-        # Ties depend on label order; identical labels can diverge across schedules.
-        key = levels, labels.tobytes()
-        if key in seen:
-            return None
-        seen.add(key)
     initial = _occupancy(cost, labels)
     sweeps = []
     profile_moves = 0
     mask = model.observed
     rows = np.arange(model.n)
     for level, penalty in enumerate(levels, 1):
+        # Each level restarts from labels alone. Preserve their order for ties.
+        if seen is not None:
+            key = levels[level-1:], labels.tobytes()
+            if key in seen:
+                return None
+            seen.add(key)
         previous = None
         for sweep in range(1, _SWEEPS + 1):
             x, centers, residuals = solve_continuous_block(model, labels, k, penalty)
@@ -272,8 +262,8 @@ def refit_partition(model, labels, k, terminal_objective=None, diagnostics=None)
     def equivalent(i, j):
         # Only the conditional likelihood of group j changes if it joins i.
         group = labels == j
-        return _equivalent(model.regional_columns(centers[j])[group].sum(),
-                           model.regional_columns(centers[i])[group].sum())
+        before = model.regional_columns(centers[j])[group].sum()
+        return negligible_change(before, model.log_ratio(centers[j], centers[i], group).sum())
 
     if duplicate_centers(centers, equivalent):
         raise CollapsedPartition("Duplicate fully supported conditional centers")

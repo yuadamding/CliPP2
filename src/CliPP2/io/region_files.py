@@ -42,7 +42,7 @@ def _integer(value: str, *, name: str, minimum: int = 0) -> int:
     return int(value)
 
 
-def _read_region(path):
+def _read_region(path, alleles):
     tokens = (path / "purity.txt").read_text(encoding="utf-8").split()
     if len(tokens) != 1:
         raise TumorTxtError(f"{path}/purity.txt must contain exactly one number.")
@@ -55,6 +55,11 @@ def _read_region(path):
                  _integer(row["position"], name=f"{path} position", minimum=1))
         if locus in observations:
             raise TumorTxtError(f"{path}: duplicate SNV locus {locus!r}.")
+        for field in ("REF", "ALT"):
+            base = row.get(field, ".").upper()
+            if base != "." and alleles.setdefault((locus, field), base) != base:
+                raise TumorTxtError(f"{path}: conflicting {field} at {locus[0]}:{locus[1]}; "
+                                    "use distinct canonical mutation IDs for different alleles.")
         observations[locus] = _read_counts(row, path, _integer)
 
     _, columns, rows = _read_text_table(path / "cna.txt", columns=_CNA_COLUMNS, canonical=False, allow_empty=True)
@@ -89,8 +94,9 @@ def _read_region(path):
 
 
 def read_region_directory(path: Path):
-    """Yield typed, one-state observations after joining inclusive CNA intervals."""
-    regions = {region.name: _read_region(region) for region in _regions(path)}
+    """Join harmonized loci across regions; check REF and ALT where supplied."""
+    alleles = {}
+    regions = {region.name: _read_region(region, alleles) for region in _regions(path)}
     loci = sorted({locus for _, observations, _ in regions.values() for locus in observations})
 
     def rows():

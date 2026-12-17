@@ -90,9 +90,10 @@ def _read_text_table(path, *, columns=SCHEMA_COLUMNS, canonical=True, allow_empt
 
 def _nonnegative_integer(value, *, name):
     numeric = _finite_float(value, name=name)
-    if numeric < 0.0 or not np.isclose(numeric, round(numeric), rtol=0.0, atol=1e-8):
+    integer = round(numeric)
+    if numeric < 0.0 or abs(numeric - integer) > 1e-8:
         raise TumorTxtError(f"{name} must be a nonnegative integer.")
-    return int(round(numeric))
+    return integer
 
 
 def _check_normal_cn(row, context):

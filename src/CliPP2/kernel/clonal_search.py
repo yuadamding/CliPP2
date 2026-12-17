@@ -163,7 +163,7 @@ def _partitions(model, k, starts, details):
                           else "nonconverged", reason=str(exc))
             continue
         if solution is None:
-            record.update(status="duplicate_initial")
+            record.update(status="duplicate_path")
             continue
         labels, q, diagnostics = solution
         labels = _canonical_labels(labels, k)
@@ -188,7 +188,7 @@ def _partitions(model, k, starts, details):
             yield record["start"], part
 
 
-def _evaluate_order(model, k, starts, options, pilot=None):
+def _evaluate_order(model, k, starts, options, pilot):
     details = []
     parts = list(_partitions(model, k, starts, details))
     summary = dict(k=k, starts=details, distinct_partitions=len(parts), valid_fits=0,
@@ -210,8 +210,6 @@ def _evaluate_order(model, k, starts, options, pilot=None):
         summary["score_attempts"].append(record)
         try:
             if part is None:
-                if pilot is None:
-                    pilot = _pilot_centers(model, k)
                 score = fit_order_score(model, pilot, np.full(k, 1./k), **options)
             else:
                 score = score_order(model, part, **options)

@@ -33,10 +33,9 @@ class OrderScore:
     clonal_weight: float
 
 
-def _equivalent(before, after):
-    # Log probabilities include several rounded logarithms and products.
-    return (math.isfinite(before) and math.isfinite(after)
-            and abs(before - after) <= 16. * np.finfo(float).eps * (1. + abs(before)))
+def negligible_change(before, change):
+    return (math.isfinite(before) and math.isfinite(change)
+            and abs(change) <= 16. * np.finfo(float).eps * (1. + abs(before)))
 
 
 def full_centers(free):
@@ -82,7 +81,7 @@ def _fixed_multiplicity_coordinate(alt_mass, slopes, ref_mass):
         return min(c, math.nextafter(1., 0.))
     if 1. - _CCF_EPS <= c < 1.:
         ll = alt_mass * math.log(c) + ref_mass @ np.log1p(-slopes * c)
-        if _equivalent(ll, ref_mass @ np.log1p(-slopes)):
+        if negligible_change(ll, ref_mass @ np.log1p(-slopes) - ll):
             return 1.
     return c
 
@@ -176,6 +175,16 @@ class ClonalModel:
         columns = [self.log_clonal]
         columns.extend(self.regional_columns(center).sum(axis=1) for center in centers)
         return np.column_stack(columns)
+
+    def log_ratio(self, old, new, rows=slice(None)):
+        """Per-mutation change, cancelling binomial constants before rounding."""
+        s, a, f = self.scaling[rows], self.alt[rows], self.ref[rows]
+        p = np.minimum(1., s * old)
+        d = np.minimum(1., s * new) - p
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            alt = np.where((a > 0) & (d != 0), a * np.log1p(d / p), 0.)
+            ref = np.where((f > 0) & (d != 0), f * np.log1p(-d / (1. - p)), 0.)
+            return (alt + ref).sum(axis=1)
 
 
 @dataclass
@@ -297,14 +306,21 @@ def _refine(model, state, maximum, tolerance):
 
 
 def _check_distinct(model, state):
-    # Replace component j by i at the fitted weights, never re-score a smaller K.
-    def equivalent(i, j):
-        logs = np.log(state.weights)
-        joint = state.columns + logs
-        joint[:, j] = state.columns[:, i] + logs[j]
-        return _equivalent(state.log_likelihood, logsumexp(joint, axis=1).sum())
+    centers = full_centers(state.centers)
 
-    if duplicate_centers(full_centers(state.centers), equivalent):
+    def equivalent(i, j):
+        delta = model.log_ratio(centers[j], centers[i])
+        if np.all(np.abs(delta) < .5):
+            change = np.log1p(state.posterior[:, j] * np.expm1(delta)).sum()
+        else:
+            # A boundary component can gain support even when its posterior was zero.
+            logs = np.log(state.weights)
+            joint = state.columns + logs
+            joint[:, j] = state.columns[:, i] + logs[j]
+            change = logsumexp(joint, axis=1).sum() - state.log_likelihood
+        return negligible_change(state.log_likelihood, change)
+
+    if duplicate_centers(centers, equivalent):
         raise CollapsedOrder("Duplicate free or fixed clonal center")
 
 

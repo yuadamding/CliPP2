@@ -16,7 +16,10 @@ def build_parser():
         epilog="Cluster 0 is occupied with CCF 1 in every region. Mixture BIC selects the cluster count "
                "at fixed multiplicities; distance-to-set assignments determine the reported CCFs.")
     inputs = fit.add_mutually_exclusive_group(required=True)
-    inputs.add_argument("--input-dir", type=Path, help="Tumor directory with regional input files.")
+    inputs.add_argument("--input-dir", type=Path,
+                        help="Regional files: harmonize one allele per locus across regions. Conflicting "
+                             "optional REF/ALT values are rejected. Every locus needs single-state CN "
+                             "with major CN >= 1 in every region, even when reads are missing.")
     inputs.add_argument("--input-file", type=Path, help="Canonical tumor TSV, optionally gzip-compressed.")
     fit.add_argument("--output-dir", type=Path, required=True, help="New directory for results.")
     defaults = FitConfig()
@@ -65,6 +68,10 @@ def main(argv=None):
         print("WARNING: No K>1 qualified. All-clonal output is forced, not evidence against subclones.")
     elif result.partition.diagnostics["forced_clonal"]:
         print("WARNING: Occupancy forced a clonal assignment at the final profiled step.")
+    for label, components in result.search_diagnostics["disconnected_regions"].items():
+        groups = " | ".join(", ".join(regions) for regions in components)
+        print(f"WARNING: Cluster {label} has disconnected measured support ({groups}). "
+              "Cross-region CCF pairing may be ambiguous.")
 
 
 if __name__ == "__main__":
