@@ -7,6 +7,7 @@ __version__ = "2.0.0"
 _EXPORTS = {
     "FitConfig": ".config",
     "FitResult": ".workflow",
+    "SelectionUnresolved": ".kernel.clonal_search",
     "TumorData": ".io.data",
     "load_tumor_txt": ".io.tumor_txt",
     "run_workflow": ".workflow",

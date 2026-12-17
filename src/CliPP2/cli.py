@@ -1,6 +1,8 @@
 """One command for fixed-multiplicity clustering."""
 import argparse
+import json
 from pathlib import Path
+import sys
 
 from . import __version__
 from .config import DEVICES, FitConfig
@@ -20,7 +22,9 @@ def build_parser():
                "and observed zero-depth pairs do not undergo this filter. "
                "Distance-to-set and direct starts compete by mixture BIC at fixed multiplicities. "
                "Report the fitted centers and occupied MAP assignments, counting assigned mutations "
-               "for cluster sizes. Cluster 0 has CCF 1 in every region.")
+               "for cluster sizes. Cluster 0 has CCF 1 in every region. Primary sMF averages "
+               "subclonal posterior probabilities, not hard labels. Unresolved selection "
+               "exits with code 3 without writing result tables.")
     inputs = fit.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--input-dir", type=Path,
                         help="Regional files: harmonize one allele per locus across regions. "
@@ -54,8 +58,16 @@ def main(argv=None):
                            missing_counts=args.missing_counts, device=args.device)
     except ValueError as error:
         parser.error(str(error))
-    from .workflow import run_workflow
-    result = run_workflow(args.input_dir or args.input_file, args.output_dir, config)
+    from .workflow import InfeasiblePartition, SelectionUnresolved, run_workflow
+    try:
+        result = run_workflow(args.input_dir or args.input_file, args.output_dir, config)
+    except (SelectionUnresolved, InfeasiblePartition) as error:
+        if args.diagnostics_json:
+            print(json.dumps(error.summary, allow_nan=False))
+        else:
+            print(f"{error.summary['selection_status']}: {error}; sMF unavailable. "
+                  "No results published.", file=sys.stderr)
+        return 3
     if args.diagnostics_json:
         print(result.diagnostics_json())
         return
@@ -64,6 +76,12 @@ def main(argv=None):
           f"{result.read_counts['empirical_cp_excluded_mutations']} excluded by empirical CP; "
           f"{result.score.k} clusters selected among qualified orders; BIC {result.score.bic:.6g}; "
           f"{result.read_counts['imputed_pairs']} input pairs imputed.")
+    summary, occupancy = result.summary, result.partition.diagnostics
+    primary = summary["smf_primary"]
+    print(f"Selection: {summary['selection_status']}; primary sMF (posterior): "
+          f"{'NA' if primary is None else format(primary, '.8g')}; "
+          f"hard: {summary['smf_hard']:.8g}; weight: {summary['smf_weight']:.8g}; "
+          f"clonal floor active: {summary['floor_active']}; occupancy edits: {occupancy['forced_labels']}.")
     for row in result.search_diagnostics["orders"]:
         if row["selected"] and row["score_start"] in ("pilot", "pooled_pilot"):
             print(f"K={row['k']} selected from direct start {row['score_start']}.")
@@ -71,15 +89,13 @@ def main(argv=None):
             failures = sorted({entry["reason"] for entry in (*row["starts"], *row["score_attempts"])
                                if "reason" in entry})
             print(f"K={row['k']} unavailable: {reason} ({'; '.join(failures)}).")
-    if result.search_diagnostics["biological_capacity"] == 1:
+    if summary["selection_status"] == "restricted_k1":
         print("WARNING: Only K=1 was allowed. Clonality is imposed by the model.")
-    elif result.search_diagnostics["forced_all_clonal"]:
-        print("WARNING: No K>1 qualified. All-clonal output is forced, not evidence against subclones.")
-    occupancy = result.partition.diagnostics
     if result.search_diagnostics["unstable_clonal"]:
         print("WARNING: At least one clonal-weight boundary check changed qualification or did not converge.")
     if result.search_diagnostics["weak_clonal"]:
-        print("WARNING: Fitted clonal weight corresponds to at most one expected mutation.")
+        print("WARNING: C0 is at its weight floor, has at most one expected draw, "
+              "or wins no ordinary MAP assignments.")
     if face := result.search_diagnostics["best_zero_clonal"]:
         print(f"Strongest discarded zero-clonal fit: K={face['k']}, log likelihood "
               f"{face['log_likelihood']:.9g}. Not eligible for selection.")
@@ -98,4 +114,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

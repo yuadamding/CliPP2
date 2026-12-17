@@ -18,8 +18,32 @@ from .io.clonal_reporting import BiologicalAssignment, assign_biological, write_
 from .io.data import freeze_record
 from .io.tumor_txt import load_tumor_txt
 from .kernel.clonal_mixture import ClonalModel, MixtureFit, full_centers
-from .kernel.clonal_search import search
-from .kernel.distance_set import Partition
+from .kernel.clonal_search import SelectionUnresolved, search
+from .kernel.distance_set import InfeasiblePartition, Partition
+
+
+def _smf_summary(posterior, weights, ordinary, labels, search_info):
+    """Estimate joint retained-SNV sMF before converting probabilities to hard labels."""
+    status = search_info["selection_status"]
+    p = float(posterior[:, 1:].sum(axis=1).mean())
+    w = float(weights[1:].sum())
+    m = float(np.mean(ordinary != 0))
+    h = float(np.mean(labels != 0))
+    return dict(selection_status=status, floor_active=bool(search_info["floor_active"]),
+                smf_primary=p if status in ("selected", "k1_compared", "k1_certified") else None,
+                smf_posterior=p, smf_weight=w, smf_map=m, smf_hard=h,
+                hard_minus_map=h-m, map_minus_posterior=m-p, posterior_minus_weight=p-w,
+                expected_counts=posterior.sum(axis=0).tolist())
+
+
+def _package_sha256():
+    package = Path(__file__).parent
+    source = hashlib.sha256()
+    for path in sorted(package.rglob("*")):
+        if path.suffix in (".py", ".cu") and path.is_file():
+            source.update(str(path.relative_to(package)).encode() + b"\0")
+            source.update(hashlib.sha256(path.read_bytes()).digest())
+    return source.hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +64,13 @@ class FitResult:
     def score(self):
         return self.mixture.score
 
+    @property
+    def summary(self):
+        """Posterior sMF and its weight, MAP and occupied-label comparators."""
+        return _smf_summary(self.mixture.posterior, self.mixture.weights,
+                            self.mixture.log_joint.argmax(axis=1), self.assignment.labels,
+                            self.search_diagnostics)
+
     def diagnostics_json(self):
         """Serialize the fitted state without adding any files to the output directory."""
         def convert(value):
@@ -51,23 +82,20 @@ class FitResult:
                 return value.item()
             raise TypeError(type(value).__name__)
 
-        package = Path(__file__).parent
-        source = hashlib.sha256()
-        for path in sorted(package.rglob("*")):
-            if path.suffix in (".py", ".cu") and path.is_file():
-                source.update(str(path.relative_to(package)).encode() + b"\0")
-                source.update(hashlib.sha256(path.read_bytes()).digest())
         joint = self.mixture.log_joint
         rows = np.arange(len(joint))
         ordinary, labels = joint.argmax(axis=1), self.assignment.labels
         posterior = self.mixture.posterior
         return json.dumps(dict(
-            version=__version__, package_sha256=source.hexdigest(), config=asdict(self.config),
+            version=__version__, package_sha256=_package_sha256(), config=asdict(self.config),
+            **_smf_summary(posterior, self.mixture.weights, ordinary, labels, self.search_diagnostics),
             tumor_id=self.tumor_id, input_mutations=self.input_mutations, reads=self.read_counts,
             region_ids=self.assignment.region_ids, score=asdict(self.score), search=self.search_diagnostics,
             centers=full_centers(self.mixture.free_centers), weights=self.mixture.weights,
             hard_counts=self.partition.counts, occupancy=self.partition.diagnostics,
             assignments=dict(mutation_ids=self.assignment.mutation_ids, ordinary_map=ordinary,
+                             p_clonal=posterior[:, 0], max_posterior=posterior[rows, ordinary],
+                             occupancy_changed=ordinary != labels,
                              published=labels, assigned_posterior=posterior[rows, labels],
                              log_loss=joint[rows, ordinary] - joint[rows, labels])),
             default=convert, allow_nan=False)
@@ -115,8 +143,19 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
     limits = nullcontext() if config.cpu_threads is None else threadpool_limits(config.cpu_threads, user_api="blas")
     with limits:
         with ClonalModel(data, device=config.device) as model:
-            selected = search(model, max_clusters=config.max_clusters,
-                              progress_callback=progress_callback)
+            try:
+                selected = search(model, max_clusters=config.max_clusters,
+                                  progress_callback=progress_callback)
+            except (SelectionUnresolved, InfeasiblePartition) as error:
+                if isinstance(error, InfeasiblePartition):
+                    error.summary = dict(selection_status="unresolved_no_fit",
+                                         reason_code="no_clonal_support", reason=str(error))
+                error.summary.update(tumor_id=data.tumor_id, input_mutations=len(data.mutation_ids),
+                                     retained_mutations=model.n, config=asdict(config),
+                                     version=__version__, package_sha256=_package_sha256(),
+                                     smf_primary=None, smf_posterior=None, smf_weight=None,
+                                     smf_hard=None, smf_map=None)
+                raise
             assignment = assign_biological(model, selected.best)
             links = MappingProxyType(_disconnected_regions(model, assignment))
             support = _support(model, assignment, selected.mixture.posterior)

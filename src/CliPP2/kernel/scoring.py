@@ -10,7 +10,7 @@ class WeightConvergenceError(RuntimeError):
     """Finite weight iterates failed the existing fixed-budget stationarity gate."""
 
 
-def fit_mixture_weights(log_columns, initial_weights=None):
+def fit_mixture_weights(log_columns, initial_weights=None, *, diagnostics=None):
     """Maximize the joint observed likelihood of an N-by-q log-emission matrix.
 
     This is a concave weight problem. The Frank-Wolfe gap bounds the
@@ -67,7 +67,11 @@ def fit_mixture_weights(log_columns, initial_weights=None):
 
     def gaps(score):
         peak = score.max()
-        return max(0., float(peak - 1.)), float(peak - score[weights > 0].min())
+        gap, active = max(0., float(peak - 1.)), float(peak - score[weights > 0].min())
+        if diagnostics is not None:
+            # Total log-likelihood bound and per-row active-coordinate residual.
+            diagnostics.update(weight_gap=n * gap, active_gap=active)
+        return gap, active
 
     # An impossible supplied boundary is an optimizer start, not an extra
     # constraint. Uniform weights are feasible because every row has support.
