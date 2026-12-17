@@ -6,7 +6,9 @@ from numbers import Integral
 import numpy as np
 
 from ..io.data import freeze_record
-from .clonal_mixture import CollapsedOrder, MixtureConvergenceError, MixtureFit, OrderScore, fit_order, full_centers
+from .clonal_mixture import (
+    CollapsedOrder, MixtureConvergenceError, MixtureFit, OrderScore, canonical_seed, fit_order, full_centers,
+)
 from .distance_set import (
     CollapsedPartition, DistanceConvergenceError, InfeasiblePartition, Partition,
     assign_occupied, fit_distance_set, occupancy_diagnostics, penalty_schedule, refit_partition,
@@ -37,26 +39,24 @@ def occupied_map(model, fit):
                      None, occupancy_diagnostics(cost, labels))
 
 
-def _fit_partition(model, partition, **options):
-    k = len(partition.counts)
-    if k == 1:
-        ll = float(model.log_clonal.sum())
-        if not np.isfinite(-2. * ll):
-            raise MixtureConvergenceError("Nonfinite all-clonal BIC")
-        return MixtureFit(OrderScore(1, ll, 0, -2. * ll, 1.), np.empty((0, model.r)),
-                          np.ones(1), model.log_clonal[:, None])
-    return fit_order(model, partition.free_centers, partition.counts / model.n, **options)
+def _all_clonal(model):
+    ll = float(model.log_clonal.sum())
+    if not np.isfinite(-2. * ll):
+        raise MixtureConvergenceError("Nonfinite all-clonal BIC")
+    return MixtureFit(OrderScore(1, ll, 0, -2. * ll, 1.), np.empty((0, model.r)),
+                      np.ones(1), model.log_clonal[:, None])
 
 
 def _pilot_centers(model, k, weight=1.):
     """Farthest first from the clonal center, over observed coordinates."""
     free = np.empty((k - 1, model.r))
     nearest = np.full(model.n, np.inf)
+    order = getattr(model, "seed_order", np.arange(model.n))
     center = np.ones(model.r)
     for j in range(k - 1):
         delta = np.where(model.observed, model.pilots - center, 0.)
         np.minimum(nearest, np.sum(weight * delta**2, axis=1), out=nearest)
-        i = nearest.argmax()
+        i = order[nearest[order].argmax()]
         free[j] = center = np.where(model.observed[i], model.pilots[i], model.pooled_pilots)
         nearest[i] = -np.inf
     free.setflags(write=False)
@@ -70,13 +70,14 @@ def _interior(centers):
 
 class _PilotGeometry:
     def __init__(self, model):
-        self.observed = model.observed
+        self.observed = model.observed[model.seed_order]
+        pilots = model.pilots[model.seed_order]
         self.pooled = model.pooled_pilots
-        if (model.pilots.shape != (model.n, model.r) or self.pooled.shape != (model.r,)
-                or not np.array_equal(np.isfinite(model.pilots), self.observed)
+        if (pilots.shape != (model.n, model.r) or self.pooled.shape != (model.r,)
+                or not np.array_equal(np.isfinite(pilots), self.observed)
                 or not self.observed.any(axis=1).all() or not np.isfinite(self.pooled).all()):
             raise ValueError('Pilot geometry requires finite observed pilots and a finite pooled fallback')
-        self.values = np.where(self.observed, model.pilots, 0.)
+        self.values = np.where(self.observed, pilots, 0.)
         self.counts = self.observed.sum(axis=1)
 
     def center(self, rows):
@@ -149,10 +150,10 @@ def _starts(previous, current, levels, weighted):
     yield "terminal_weighted", full_centers(weighted), levels[-1:]
 
 
-def _canonical_labels(labels, k):
-    # First mutation ID per free group; label zero never moves.
+def _canonical_labels(labels, k, order):
+    # First evidence-ranked mutation per free group; label zero never moves.
     first = np.full(k, len(labels))
-    np.minimum.at(first, labels, np.arange(len(labels)))
+    np.minimum.at(first, labels[order], np.arange(len(labels)))
     inverse = np.zeros(k, dtype=int)
     inverse[1 + np.argsort(first[1:])] = np.arange(1, k)
     return inverse[labels]
@@ -184,7 +185,7 @@ def _partitions(model, k, starts, details):
             record.update(status="duplicate_path")
             continue
         labels, q, diagnostics = solution
-        labels = _canonical_labels(labels, k)
+        labels = _canonical_labels(labels, k, model.seed_order)
         record.update(status="completed", terminal_objective=q, **diagnostics)
         key = labels.tobytes()
         if key in distinct:
@@ -218,18 +219,28 @@ def _evaluate_order(model, k, starts, options, pilots):
     # The terminal objective describes the proposals, not the selected estimator.
     name, proposal = min(parts, key=lambda p: (p[1].terminal_objective, p[1].labels.tobytes()))
     summary.update(partition_start=name, terminal_objective=proposal.terminal_objective)
-    best = None
+    best, seen = None, {}
     for name, start in (*parts, *pilots):
         record = dict(start=name)
         summary["score_attempts"].append(record)
+        if k > 1:
+            centers, weights = ((start.free_centers, start.counts/model.n)
+                                if isinstance(start, Partition) else (start, np.full(k, 1./k)))
+            key = tuple(a.tobytes() for a in canonical_seed(centers, weights))
+            if key in seen:
+                record.update(status="duplicate", duplicate_of=seen[key])
+                continue
+            seen[key] = name
         try:
-            if isinstance(start, Partition):
-                fit = _fit_partition(model, start, **options)
+            if k == 1:
+                fit = _all_clonal(model)
             else:
-                fit = fit_order(model, start, np.full(k, 1./k), **options)
+                fit = fit_order(model, centers, weights, diagnostics=record, **options)
         except MixtureConvergenceError as exc:
             record.update(status="collapsed" if isinstance(exc, CollapsedOrder)
                           else "nonconverged", reason=str(exc))
+            if "retry_tolerance" in record and "clonal_boundary_changed" not in record:
+                record["retry_failed"] = True
             continue
         score = fit.score
         summary["valid_fits"] += 1
@@ -283,7 +294,14 @@ def search(model, *, max_clusters, progress_callback=None, max_iterations=2000,
     winner = occupied_map(model, best)
     orders[best.score.k - 1]["selected"] = True
     covered = [row["k"] for row in orders if row["valid_fits"]]
+    attempts = [(row["k"], rec) for row in orders for rec in row["score_attempts"]]
+    faces = (dict(k=k, start=rec["start"], log_likelihood=rec["zero_clonal_ll"], reason=rec["reason"])
+             for k, rec in attempts if "zero_clonal_ll" in rec)
     diagnostics = dict(requested_capacity=int(max_clusters), biological_capacity=capacity,
+                       best_zero_clonal=max(faces, key=lambda face: face["log_likelihood"], default=None),
+                       unstable_clonal=any(rec.get("clonal_boundary_changed") or rec.get("retry_failed")
+                                           for _, rec in attempts),
+                       weak_clonal=best.score.k > 1 and model.n * best.score.clonal_weight <= 1.,
                        penalties=levels, orders=orders, covered_counts=covered,
                        incomplete_counts=[row["k"] for row in orders if not row["valid_fits"]],
                        mandatory_clonal=True, forced_all_clonal=capacity > 1 and covered == [1],

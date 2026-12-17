@@ -4,15 +4,14 @@ from dataclasses import dataclass
 from typing import Final
 
 DEVICES: Final = ("cpu", "cuda")
-MISSING_POLICIES: Final = ("zero_alt", "unobserved")
 DEFAULT_DEVICE: Final = "cpu"
-DEFAULT_MAX_CLUSTERS: Final = 10
+DEFAULT_MAX_CLUSTERS: Final = 20
 DEFAULT_MISSING_COUNTS: Final = "zero_alt"
 
 
 def validate_missing_counts(value):
-    if value not in MISSING_POLICIES:
-        raise ValueError("missing_counts must be zero_alt or unobserved.")
+    if not isinstance(value, str) or value != DEFAULT_MISSING_COUNTS:
+        raise ValueError("missing_counts must be 'zero_alt'.")
 
 
 def _integer(value, name):

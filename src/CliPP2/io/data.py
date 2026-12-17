@@ -4,10 +4,11 @@ from collections.abc import Mapping
 from dataclasses import InitVar, dataclass, field
 from decimal import Decimal
 from types import MappingProxyType
+from warnings import warn
 
 import numpy as np
 
-from ..config import validate_missing_counts
+from ..config import DEFAULT_MISSING_COUNTS, validate_missing_counts
 from . import _identifier, _safe_tumor_id
 
 
@@ -62,11 +63,12 @@ class TumorData:
     mapping_genuine: np.ndarray | None = None
     count_imputed: np.ndarray | None = None
     read_count_report: Mapping = field(default_factory=dict)
-    missing_counts: InitVar[str | None] = None
+    missing_counts: InitVar[str] = DEFAULT_MISSING_COUNTS
     fixed_multiplicity: np.ndarray = field(init=False, repr=False)
     empirical_cp_excluded: np.ndarray = field(init=False, repr=False)
 
     def __post_init__(self, missing_counts):
+        validate_missing_counts(missing_counts)
         object.__setattr__(self, "tumor_id", _safe_tumor_id(self.tumor_id))
         for name in ("mutation_ids", "region_ids"):
             ids = tuple(getattr(self, name))
@@ -105,10 +107,6 @@ class TumorData:
         if np.any(self.count_imputed & (self.count_observed | self.input_excluded |
                                         (self.alt_counts != 0) | (self.total_counts == 0))):
             raise ValueError("Imputation requires an eligible missing observation with zero ALT and positive depth")
-        if missing_counts is not None:
-            validate_missing_counts(missing_counts)
-            if self.count_imputed.any():
-                raise ValueError("Cannot apply a missing-count policy to already imputed reads")
         measured = self.measured
         if np.any((measured | self.count_imputed) & ~self.mapping_genuine):
             raise ValueError("Scientific observations require genuine, unambiguous single-state CN mapping")
@@ -126,21 +124,25 @@ class TumorData:
         excluded = failed.any(axis=1)
         object.__setattr__(self, "empirical_cp_excluded", readonly_array(excluded))
         has_measurement = measured.any(axis=1)
+        ignored = int(np.count_nonzero(~self.count_observed & ~self.count_imputed & (self.total_counts > 0)))
+        if ignored:
+            warn(f"{self.tumor_id}: ignoring positive read counts for {ignored} mutation-region "
+                 "pairs marked count_observed=0; these are missing reads.", stacklevel=2)
         report = dict(self.read_count_report, unmeasured_mutations=int((~has_measurement).sum()),
+                      ignored_count_pairs=ignored,
                       empirical_cp_excluded_mutations=int(excluded.sum()),
                       empirical_cp_failed_pairs=int(failed.sum()))
-        if missing_counts is not None:
-            missing = (~self.count_observed & ~self.input_excluded & (missing_counts == "zero_alt")
-                       & (has_measurement & ~excluded)[:, None])
-            medians = {}
-            if missing.any():
-                if np.any(missing & ~self.mapping_genuine):
-                    raise ValueError("Imputation requires genuine, unambiguous single-state CN mapping")
-                depth, medians = self._imputed_depths(missing)
-                object.__setattr__(self, "total_counts", readonly_array(depth))
-                object.__setattr__(self, "alt_counts", readonly_array(np.where(missing, 0., self.alt_counts)))
-                object.__setattr__(self, "count_imputed", readonly_array(missing))
-            report.update(policy=missing_counts, imputed_pairs=int(missing.sum()), regional_medians=medians)
+        # Recompute even for previously imputed arrays: donors may have changed.
+        missing = ~self.count_observed & ~self.input_excluded & (has_measurement & ~excluded)[:, None]
+        medians = {}
+        if missing.any():
+            if np.any(missing & ~self.mapping_genuine):
+                raise ValueError("Imputation requires genuine, unambiguous single-state CN mapping")
+            depth, medians = self._imputed_depths(missing)
+            object.__setattr__(self, "total_counts", readonly_array(depth))
+            object.__setattr__(self, "alt_counts", readonly_array(np.where(missing, 0., self.alt_counts)))
+        object.__setattr__(self, "count_imputed", readonly_array(missing))
+        report.update(policy=missing_counts, imputed_pairs=int(missing.sum()), regional_medians=medians)
         object.__setattr__(self, "read_count_report", freeze_record(report))
 
     def _imputed_depths(self, missing):

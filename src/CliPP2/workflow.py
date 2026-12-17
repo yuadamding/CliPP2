@@ -2,7 +2,9 @@
 
 from collections.abc import Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import hashlib
+import json
 from pathlib import Path
 from types import MappingProxyType
 
@@ -10,10 +12,12 @@ import numpy as np
 from scipy.sparse.csgraph import connected_components
 from threadpoolctl import threadpool_limits
 
+from . import __version__
 from .config import FitConfig
 from .io.clonal_reporting import BiologicalAssignment, assign_biological, write_results
+from .io.data import freeze_record
 from .io.tumor_txt import load_tumor_txt
-from .kernel.clonal_mixture import ClonalModel, MixtureFit
+from .kernel.clonal_mixture import ClonalModel, MixtureFit, full_centers
 from .kernel.clonal_search import search
 from .kernel.distance_set import Partition
 
@@ -35,6 +39,48 @@ class FitResult:
     @property
     def score(self):
         return self.mixture.score
+
+    def diagnostics_json(self):
+        """Serialize the fitted state without adding any files to the output directory."""
+        def convert(value):
+            if isinstance(value, Mapping):
+                return dict(value)
+            if isinstance(value, np.ndarray):
+                return value.tolist()
+            if isinstance(value, np.generic):
+                return value.item()
+            raise TypeError(type(value).__name__)
+
+        package = Path(__file__).parent
+        source = hashlib.sha256()
+        for path in sorted(package.rglob("*")):
+            if path.suffix in (".py", ".cu") and path.is_file():
+                source.update(str(path.relative_to(package)).encode() + b"\0")
+                source.update(hashlib.sha256(path.read_bytes()).digest())
+        joint = self.mixture.log_joint
+        rows = np.arange(len(joint))
+        ordinary, labels = joint.argmax(axis=1), self.assignment.labels
+        posterior = self.mixture.posterior
+        return json.dumps(dict(
+            version=__version__, package_sha256=source.hexdigest(), config=asdict(self.config),
+            tumor_id=self.tumor_id, input_mutations=self.input_mutations, reads=self.read_counts,
+            region_ids=self.assignment.region_ids, score=asdict(self.score), search=self.search_diagnostics,
+            centers=full_centers(self.mixture.free_centers), weights=self.mixture.weights,
+            hard_counts=self.partition.counts, occupancy=self.partition.diagnostics,
+            assignments=dict(mutation_ids=self.assignment.mutation_ids, ordinary_map=ordinary,
+                             published=labels, assigned_posterior=posterior[rows, labels],
+                             log_loss=joint[rows, ordinary] - joint[rows, labels])),
+            default=convert, allow_nan=False)
+
+
+def _support(model, assignment, posterior):
+    """Separate evidence under hard assignments from responsibility-weighted support."""
+    measured = model.observed & np.isfinite(assignment.multiplicities)
+    imputed = model.observed & ~measured
+    hard = np.zeros((*assignment.centers.shape, 2), dtype=int)
+    np.add.at(hard, assignment.labels, np.stack((measured, imputed), axis=-1))
+    return freeze_record(dict(measured=hard[:, :, 0], imputed=hard[:, :, 1],
+                              soft_measured=posterior.T @ measured, soft_imputed=posterior.T @ imputed))
 
 
 def _disconnected_regions(model, assignment):
@@ -73,7 +119,10 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
                               progress_callback=progress_callback)
             assignment = assign_biological(model, selected.best)
             links = MappingProxyType(_disconnected_regions(model, assignment))
-            diagnostics = MappingProxyType(dict(selected.diagnostics, disconnected_regions=links))
+            support = _support(model, assignment, selected.mixture.posterior)
+            purity = dict(zip(data.region_ids, data.purity[0]))
+            diagnostics = MappingProxyType(dict(selected.diagnostics, disconnected_regions=links,
+                                                support=support, purity=MappingProxyType(purity)))
         paths = write_results(data.tumor_id, assignment, output)
     return FitResult(data.tumor_id, config, len(data.mutation_ids), data.read_count_report,
                      selected.best, selected.mixture, assignment, diagnostics, paths)

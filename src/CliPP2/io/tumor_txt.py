@@ -17,6 +17,8 @@ SCHEMA_COLUMNS = (
     "mutation_id", "sample_id", "alt_count", "ref_count", "count_observed",
     "purity", "segment_id", "cn_state_id", "cn_state_fraction", "allele_a_cn", "allele_b_cn",
 )
+_CONTROLS = {"count_observed", "input_excluded", "mapping_genuine", "_mapping_genuine",
+             "normal_cn", "cn_state_id", "cn_state_fraction", "segment_cn_states"}
 
 
 def _canonical_id(metadata, path):
@@ -60,6 +62,10 @@ def _read_text_table(path, *, columns=SCHEMA_COLUMNS, canonical=True, allow_empt
                 if not values or len(set(values)) != len(values) or any(not v or v != v.strip() for v in values):
                     raise TumorTxtError(f"{path}:{number}: invalid, blank or duplicate header columns.")
                 header = values
+                for name in header:
+                    if name.lower() in _CONTROLS and name != name.lower():
+                        raise TumorTxtError(f"{path}:{number}: use {name.lower()!r}, not {name!r}; "
+                                            "control column names are case-sensitive.")
                 if "segment_cn_states" in header:
                     raise TumorTxtError(f"{path}: segment_cn_states is retired; supply one CN state per segment.")
                 missing = sorted(set(columns).difference(header))
@@ -134,9 +140,14 @@ def _check_alleles(row, seen, mutation, context):
         field = column.upper()
         if field in ("REF", "ALT") and value != ".":
             base = value.upper()
+            if "," in base or base != base.strip():
+                raise TumorTxtError(f"{context}: expected a single {field} allele at {mutation}.")
             if seen.setdefault((mutation, field), base) != base:
                 raise TumorTxtError(f"{context}: conflicting {field} at {mutation}; "
                                     "use distinct canonical mutation IDs for different alleles.")
+            other = "REF" if field == "ALT" else "ALT"
+            if seen.get((mutation, other)) == base:
+                raise TumorTxtError(f"{context}: REF and ALT must differ at {mutation}.")
 
 
 def _normalize_row(row, alleles, *, row_number):

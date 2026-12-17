@@ -69,7 +69,7 @@ def _occupied(labels, n, k):
             and np.bincount(labels.astype(int, copy=False), minlength=k).all())
 
 
-def assign_occupied(cost, incumbent=None):
+def assign_occupied(cost, incumbent=None, *, order=None):
     """Match distinct representatives at minimum excess over independent minima."""
     cost = np.asarray(cost, dtype=float)
     if cost.ndim != 2 or not all(cost.shape) or np.isnan(cost).any() or np.any(cost < 0):
@@ -81,9 +81,14 @@ def assign_occupied(cost, incumbent=None):
     labels = cost.argmin(axis=1)
     if not np.bincount(labels, minlength=k).all():
         try:
-            rows, cols = linear_sum_assignment((cost - base[:, None]).T)
+            excess = cost - base[:, None]
+            if order is not None:
+                excess = excess[order]
+            rows, cols = linear_sum_assignment(excess.T)
         except ValueError as exc:
             raise InfeasiblePartition("No distinct feasible representatives") from exc
+        if order is not None:
+            cols = order[cols]
         if len(rows) != k or not np.isfinite(cost[cols, rows]).all():
             raise InfeasiblePartition("No distinct feasible representatives")
         labels[cols] = rows
@@ -194,7 +199,7 @@ def fit_distance_set(model, initial_centers, levels=None, *, seen=None):
     if not levels or not np.isfinite(levels).all() or min(levels) <= 0.:
         raise ValueError("Expected a nonempty positive finite penalty schedule")
     cost = squared_distances(model, model.pilots, initial_centers)
-    labels = assign_occupied(cost)
+    labels = assign_occupied(cost, order=model.seed_order)
     initial = occupancy_diagnostics(cost, labels)
     sweeps = []
     profile_moves = 0
@@ -218,12 +223,12 @@ def fit_distance_set(model, initial_centers, levels=None, *, seen=None):
                 raise DistanceConvergenceError("Nonfinite distance-to-set objective")
             if previous is not None and objective > previous + _TOLERANCE * max(1., previous):
                 raise DistanceConvergenceError("Distance-to-set objective increased within a level")
-            updated = assign_occupied(cost, labels)
+            updated = assign_occupied(cost, labels, order=model.seed_order)
             if level == len(levels) and np.array_equal(updated, labels):
                 # At large penalties x is pinned to the incumbent. Compare
                 # alternatives after optimizing x, not at its incumbent value.
                 cost = profiled_costs(model, centers, penalty)
-                updated = assign_occupied(cost, labels)
+                updated = assign_occupied(cost, labels, order=model.seed_order)
                 previous = float(cost[rows, updated].sum())
                 profile_moves += int(not np.array_equal(updated, labels))
             else:

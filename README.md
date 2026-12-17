@@ -18,7 +18,7 @@ This CPU implementation needs no C++ compiler, CUDA, or PyTorch.
 clipp2 fit --input-dir tumor/ --output-dir results/
 ```
 
-Use a new output directory. Fits run on CPU; `--max-clusters` defaults to 10.
+Use a new output directory. Fits run on CPU; `--max-clusters` defaults to 20.
 
 ## Input
 

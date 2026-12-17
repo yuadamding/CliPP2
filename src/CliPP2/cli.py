@@ -3,7 +3,7 @@ import argparse
 from pathlib import Path
 
 from . import __version__
-from .config import DEVICES, MISSING_POLICIES, FitConfig
+from .config import DEVICES, FitConfig
 
 
 def build_parser():
@@ -13,8 +13,11 @@ def build_parser():
     fit = parser.add_subparsers(dest="command", required=True).add_parser(
         "fit", allow_abbrev=False, help="Run one tumor fit.",
         description="Keep SNVs with 0 < empirical CP <= 1.5 in every eligible measured region, then fit jointly.",
-        epilog="Both formats reserve optional REF/ALT columns for alleles. Names and alleles are "
-               "case-insensitive; conflicting alleles are rejected. A dot denotes an unknown allele. "
+        epilog="Only REF/ALT column names and allele values are case-insensitive. Supply one "
+               "consistent allele per field, REF different from ALT, or . for unknown. "
+               "Control columns such as count_observed and input_excluded require exact case. "
+               "Measured ALT=0 at positive depth fails CP for the whole mutation; missing reads "
+               "and observed zero-depth pairs do not undergo this filter. "
                "Distance-to-set and direct starts compete by mixture BIC at fixed multiplicities. "
                "Report the fitted centers and occupied MAP assignments, counting assigned mutations "
                "for cluster sizes. Cluster 0 has CCF 1 in every region.")
@@ -25,16 +28,17 @@ def build_parser():
                              "with major CN >= 1 in every region, even when reads are missing.")
     inputs.add_argument("--input-file", type=Path, help="Canonical tumor TSV, optionally gzip-compressed.")
     fit.add_argument("--output-dir", type=Path, required=True, help="New directory for results.")
+    fit.add_argument("--diagnostics-json", action="store_true",
+                     help="Print fit, support and assignment diagnostics as JSON on stdout instead of text.")
     defaults = FitConfig()
     fit.add_argument("--device", choices=DEVICES, default=defaults.device,
                      help="Emission backend (default: %(default)s).")
     fit.add_argument("--max-clusters", type=int, default=defaults.max_clusters,
                      help="Maximum clusters including occupied clonal label 0 (default: %(default)s).")
     fit.add_argument("--cpu-threads", type=int, help="Optional BLAS thread limit.")
-    fit.add_argument("--missing-counts", choices=MISSING_POLICIES, default=defaults.missing_counts,
-                     help="Policy for missing counts (default: %(default)s). zero_alt imputes zero ALT "
-                          "at the regional median depth, favoring low CCF. Use unobserved to omit "
-                          "unavailable reads from the likelihood.")
+    fit.add_argument("--missing-counts", choices=(defaults.missing_counts,), default=defaults.missing_counts,
+                     help="Eligible missing reads always receive zero ALT at the regional median depth. "
+                          "This assumes absence and favors low CCF.")
     return parser
 
 
@@ -52,6 +56,9 @@ def main(argv=None):
         parser.error(str(error))
     from .workflow import run_workflow
     result = run_workflow(args.input_dir or args.input_file, args.output_dir, config)
+    if args.diagnostics_json:
+        print(result.diagnostics_json())
+        return
     print(f"{result.tumor_id}: fitted {len(result.assignment.mutation_ids)}/{result.input_mutations} mutations; "
           f"{result.read_counts['unmeasured_mutations']} without measured reads; "
           f"{result.read_counts['empirical_cp_excluded_mutations']} excluded by empirical CP; "
@@ -69,6 +76,18 @@ def main(argv=None):
     elif result.search_diagnostics["forced_all_clonal"]:
         print("WARNING: No K>1 qualified. All-clonal output is forced, not evidence against subclones.")
     occupancy = result.partition.diagnostics
+    if result.search_diagnostics["unstable_clonal"]:
+        print("WARNING: At least one clonal-weight boundary check changed qualification or did not converge.")
+    if result.search_diagnostics["weak_clonal"]:
+        print("WARNING: Fitted clonal weight corresponds to at most one expected mutation.")
+    if face := result.search_diagnostics["best_zero_clonal"]:
+        print(f"Strongest discarded zero-clonal fit: K={face['k']}, log likelihood "
+              f"{face['log_likelihood']:.9g}. Not eligible for selection.")
+    support = result.search_diagnostics["support"]
+    imputed_only = ((support["measured"] == 0) & (support["imputed"] > 0)).sum()
+    if imputed_only:
+        print(f"WARNING: {imputed_only} cluster-region coordinates have only imputed reads "
+              "among assigned mutations. These are not measured observations.")
     if occupancy["forced_labels"]:
         print(f"WARNING: Occupancy changed {occupancy['forced_labels']} MAP labels "
               f"(forced clonal: {occupancy['forced_clonal']}; log posterior loss: {occupancy['excess_cost']:.6g}).")
