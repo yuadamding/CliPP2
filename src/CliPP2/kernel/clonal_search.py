@@ -6,10 +6,10 @@ from numbers import Integral
 import numpy as np
 
 from ..io.data import freeze_record
-from .clonal_mixture import CollapsedOrder, MixtureConvergenceError, OrderScore, fit_order_score
+from .clonal_mixture import CollapsedOrder, MixtureConvergenceError, OrderScore, fit_order_score, full_centers
 from .distance_set import (
     CollapsedPartition, DistanceConvergenceError, InfeasiblePartition, Partition,
-    fit_distance_set, full_centers, penalty_schedule, refit_partition,
+    fit_distance_set, penalty_schedule, refit_partition,
 )
 
 
@@ -41,6 +41,7 @@ def _pilot_centers(model, k, weight=1.):
         i = nearest.argmax()
         free[j] = center = np.where(model.observed[i], model.pilots[i], model.pooled_pilots)
         nearest[i] = -np.inf
+    free.setflags(write=False)
     return free
 
 
@@ -119,7 +120,7 @@ class _PilotGeometry:
             yield _interior(selected), _interior(group_centers)
 
 
-def _starts(model, k, previous, current, levels):
+def _starts(previous, current, levels, weighted):
     for mode, pair in (("prepend", previous), ("replace", current)):
         for family, free in zip(("farthest", "split"), pair):
             if mode == "replace":
@@ -127,8 +128,7 @@ def _starts(model, k, previous, current, levels):
                 free = np.delete(free, nearest, axis=0)
             yield f"{mode}_{family}", full_centers(free), levels
     # Depth influences this seed only, not the distance objective or BIC pilot.
-    pilot = _pilot_centers(model, k, model.depth * model.scaling)
-    yield "terminal_weighted", full_centers(pilot), levels[-1:]
+    yield "terminal_weighted", full_centers(weighted), levels[-1:]
 
 
 def _canonical_labels(labels, k):
@@ -188,7 +188,7 @@ def _partitions(model, k, starts, details):
             yield record["start"], part
 
 
-def _evaluate_order(model, k, starts, options):
+def _evaluate_order(model, k, starts, options, pilot=None):
     details = []
     parts = list(_partitions(model, k, starts, details))
     summary = dict(k=k, starts=details, distinct_partitions=len(parts), valid_fits=0,
@@ -210,7 +210,9 @@ def _evaluate_order(model, k, starts, options):
         summary["score_attempts"].append(record)
         try:
             if part is None:
-                score = fit_order_score(model, _pilot_centers(model, k), np.full(k, 1./k), **options)
+                if pilot is None:
+                    pilot = _pilot_centers(model, k)
+                score = fit_order_score(model, pilot, np.full(k, 1./k), **options)
             else:
                 score = score_order(model, part, **options)
         except MixtureConvergenceError as exc:
@@ -241,11 +243,14 @@ def search(model, *, max_clusters, progress_callback=None, max_iterations=2000,
     levels = penalty_schedule(model) if capacity > 1 else ()
     options = dict(max_iterations=max_iterations, gradient_tolerance=gradient_tolerance)
     families = _PilotGeometry(model).seed_families(capacity)
+    # Each farthest-first sequence depends only on the points already selected.
+    weighted = _pilot_centers(model, capacity, model.depth * model.scaling)
+    pilot = _pilot_centers(model, capacity)
     previous = winner = best = None
     orders = []
     for k, current in enumerate(families, 1):
-        starts = _starts(model, k, previous, current, levels)
-        part, score, row = _evaluate_order(model, k, starts, options)
+        starts = _starts(previous, current, levels, weighted[:k-1])
+        part, score, row = _evaluate_order(model, k, starts, options, pilot[:k-1])
         previous = current
         orders.append(row)
         if score is not None and (best is None or score.bic < best.bic):

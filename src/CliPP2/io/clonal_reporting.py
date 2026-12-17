@@ -9,7 +9,7 @@ import tempfile
 
 import numpy as np
 
-from ..kernel.distance_set import full_centers
+from ..kernel.clonal_mixture import full_centers
 from . import _safe_tumor_id
 from .data import readonly_array
 

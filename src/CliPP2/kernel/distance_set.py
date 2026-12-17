@@ -7,6 +7,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.special import xlog1py, xlogy
 
 from ..io.data import freeze_record, readonly_array
+from .clonal_mixture import _equivalent, duplicate_centers, full_centers
 
 
 class InfeasiblePartition(ValueError):
@@ -42,10 +43,6 @@ class Partition:
         for field in ("labels", "free_centers", "supported", "counts"):
             object.__setattr__(self, field, readonly_array(getattr(self, field)))
         object.__setattr__(self, "diagnostics", freeze_record(self.diagnostics))
-
-
-def full_centers(free):
-    return np.vstack((np.ones((1, free.shape[1])), free))
 
 
 def penalty_schedule(model):
@@ -270,7 +267,14 @@ def refit_partition(model, labels, k, terminal_objective=None, diagnostics=None)
         supported[j] = model.observed[group].any(axis=0)
         for r in range(model.r):
             free[j, r] = model.coordinate_mle(r, indicator, model.pooled_pilots[r])
-    complete = full_centers(free[supported.all(axis=1)])
-    if len(np.unique(complete, axis=0)) != len(complete):
-        raise CollapsedPartition("Exact duplicate fully supported conditional centers")
+    centers = full_centers(np.where(supported, free, np.nan))
+
+    def equivalent(i, j):
+        # Only the conditional likelihood of group j changes if it joins i.
+        group = labels == j
+        return _equivalent(model.regional_columns(centers[j])[group].sum(),
+                           model.regional_columns(centers[i])[group].sum())
+
+    if duplicate_centers(centers, equivalent):
+        raise CollapsedPartition("Duplicate fully supported conditional centers")
     return Partition(labels, free, supported, np.bincount(labels), terminal_objective, diagnostics or {})

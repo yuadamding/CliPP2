@@ -11,7 +11,7 @@ from ..config import DEFAULT_DEVICE, validate_device
 from ..io.data import TumorData, readonly_array
 from .scoring import WeightConvergenceError, fit_mixture_weights
 
-_ENDPOINT_EPS = 4. * np.finfo(float).eps
+_CCF_EPS = 4. * np.finfo(float).eps
 
 
 class MixtureConvergenceError(RuntimeError):
@@ -39,6 +39,21 @@ def _equivalent(before, after):
             and abs(before - after) <= 16. * np.finfo(float).eps * (1. + abs(before)))
 
 
+def full_centers(free):
+    return np.vstack((np.ones((1, free.shape[1])), free))
+
+
+def duplicate_centers(centers, equivalent):
+    """Check machine-close pairs only; a missing coordinate cannot establish equality."""
+    for j in range(1, len(centers)):
+        near = (np.abs(centers[:j] - centers[j]) <= _CCF_EPS).all(axis=1)
+        for i in np.flatnonzero(near):
+            # Either free center can come first. Never replace fixed center 0.
+            if np.array_equal(centers[i], centers[j]) or (equivalent(i, j) and (i == 0 or equivalent(j, i))):
+                return True
+    return False
+
+
 def _fixed_multiplicity_coordinate(alt_mass, slopes, ref_mass):
     """Exact scalar optimum by the bracketed monotone binomial score."""
     if not alt_mass:
@@ -48,7 +63,7 @@ def _fixed_multiplicity_coordinate(alt_mass, slopes, ref_mass):
     if not len(slopes):
         return 1.
     if len(slopes) == 1:
-        c = min(1., float(alt_mass / (slopes[0] * (alt_mass + ref_mass[0]))))
+        c = min(1., float((alt_mass / (alt_mass + ref_mass[0])) / slopes[0]))
     else:
         coefficients = slopes * ref_mass
 
@@ -63,9 +78,9 @@ def _fixed_multiplicity_coordinate(alt_mass, slopes, ref_mass):
         c = float(brentq(score, 0., 1., xtol=1e-15))
     # A true unit optimum can round just inside the box. Check its conditional
     # likelihood, not biological proximity; positive ALT already rules out zero.
-    if c >= 1. - _ENDPOINT_EPS and np.any(slopes == 1.):
+    if c >= 1. - _CCF_EPS and np.any(slopes == 1.):
         return min(c, math.nextafter(1., 0.))
-    if 1. - _ENDPOINT_EPS <= c < 1.:
+    if 1. - _CCF_EPS <= c < 1.:
         ll = alt_mass * math.log(c) + ref_mass @ np.log1p(-slopes * c)
         if _equivalent(ll, ref_mass @ np.log1p(-slopes)):
             return 1.
@@ -252,7 +267,7 @@ def _refine(model, state, maximum, tolerance):
         # A coordinate infinitesimally inside its active face may have an
         # outward derivative while the objective is already rounded to its
         # boundary value. Evaluate that exact face, not a relaxed KKT gate.
-        epsilon = _ENDPOINT_EPS
+        epsilon = _CCF_EPS
         near_lower = (state.centers > 0.) & (state.centers <= epsilon) & (gradient < 0.)
         near_upper = (state.centers < 1.) & (state.centers >= 1.-epsilon) & (gradient > 0.)
         if near_lower.any() or near_upper.any():
@@ -282,25 +297,15 @@ def _refine(model, state, maximum, tolerance):
 
 
 def _check_distinct(model, state):
-    # Only machine-distance endpoint differences may stand for the same
-    # component. Verify a proposed merge at the fitted weights, without ever
-    # using the reduced-order fit to score the original K.
-    seen = {(1.,) * model.r: 0}
-    exact = set(seen)
-    for j, center in enumerate(state.centers, 1):
-        if tuple(center) in exact:
-            raise CollapsedOrder("Duplicate free or fixed clonal center")
-        exact.add(tuple(center))
-        rounded = np.where(center <= _ENDPOINT_EPS, 0.,
-                           np.where(center >= 1. - _ENDPOINT_EPS, 1., center))
-        i = seen.setdefault(tuple(rounded), j)
-        if i == j:
-            continue
+    # Replace component j by i at the fitted weights, never re-score a smaller K.
+    def equivalent(i, j):
         logs = np.log(state.weights)
         joint = state.columns + logs
         joint[:, j] = state.columns[:, i] + logs[j]
-        if _equivalent(state.log_likelihood, logsumexp(joint, axis=1).sum()):
-            raise CollapsedOrder("Duplicate free or fixed clonal center")
+        return _equivalent(state.log_likelihood, logsumexp(joint, axis=1).sum())
+
+    if duplicate_centers(full_centers(state.centers), equivalent):
+        raise CollapsedOrder("Duplicate free or fixed clonal center")
 
 
 def fit_order_score(model, free_centers, initial_weights, *, max_iterations=2000, gradient_tolerance=1e-5):

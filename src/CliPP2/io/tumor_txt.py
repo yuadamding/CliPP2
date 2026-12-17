@@ -9,7 +9,7 @@ import numpy as np
 
 from ..config import DEFAULT_MISSING_COUNTS, validate_missing_counts
 from . import TumorTxtError, _finite_float, _identifier, _safe_tumor_id
-from .data import PURITY_MEAN_ATOL, TumorData
+from .data import TumorData
 
 TUMOR_TXT_SCHEMA = "clipp2.tumor.long.v1"
 SCHEMA_COLUMNS = (
@@ -159,16 +159,14 @@ def _prepare(tumor_id, parsed, *, missing_counts):
         pair = row["allele_a_cn"], row["allele_b_cn"]
         if segments.setdefault(segment, pair) != pair:
             raise TumorTxtError(f"CN pair is inconsistent within region/segment {segment!r}.")
-        purities.setdefault(region, []).append(row["purity"])
+        if purities.setdefault(region, row["purity"]) != row["purity"]:
+            raise TumorTxtError(f"purity must be constant across sample {region!r}.")
         row["alt_count"] = row["alt_count"] or 0
         row["depth"] = row["alt_count"] + (row["ref_count"] or 0)
         rows[unit] = row
 
     mutations = tuple(sorted({mutation for mutation, _ in rows}))
     regions = tuple(sorted(purities))
-    for region, values in purities.items():
-        if not np.allclose(values, float(np.mean(values)), rtol=0., atol=PURITY_MEAN_ATOL):
-            raise TumorTxtError(f"purity must be constant across sample {region!r}.")
     if len(rows) != len(mutations) * len(regions):
         absent = (pair for pair in product(mutations, regions) if pair not in rows)
         missing = list(islice(absent, 5))
@@ -182,7 +180,7 @@ def _prepare(tumor_id, parsed, *, missing_counts):
     return TumorData(
         tumor_id=tumor_id, mutation_ids=mutations, region_ids=regions,
         alt_counts=column("alt_count"), total_counts=column("depth"),
-        purity=np.broadcast_to([min(purities[r]) for r in regions], (len(mutations), len(regions))),
+        purity=np.broadcast_to([purities[r] for r in regions], (len(mutations), len(regions))),
         major_cn=column("allele_a_cn"), minor_cn=column("allele_b_cn"),
         count_observed=column("count_observed", bool), missing_counts=missing_counts,
         mapping_genuine=column("mapping_genuine", bool), input_excluded=column("input_excluded", bool),

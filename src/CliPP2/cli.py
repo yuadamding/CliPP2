@@ -12,7 +12,9 @@ def build_parser():
     parser.add_argument("--version", action="version", version=__version__)
     fit = parser.add_subparsers(dest="command", required=True).add_parser(
         "fit", allow_abbrev=False, help="Run one tumor fit.",
-        description="Keep SNVs with 0 < empirical CP <= 1.5 in every eligible measured region, then fit jointly.")
+        description="Keep SNVs with 0 < empirical CP <= 1.5 in every eligible measured region, then fit jointly.",
+        epilog="Cluster 0 is occupied with CCF 1 in every region. Mixture BIC selects the cluster count "
+               "at fixed multiplicities; distance-to-set assignments determine the reported CCFs.")
     inputs = fit.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--input-dir", type=Path, help="Tumor directory with regional input files.")
     inputs.add_argument("--input-file", type=Path, help="Canonical tumor TSV, optionally gzip-compressed.")
@@ -24,7 +26,9 @@ def build_parser():
                      help="Maximum clusters including occupied clonal label 0 (default: %(default)s).")
     fit.add_argument("--cpu-threads", type=int, help="Optional BLAS thread limit.")
     fit.add_argument("--missing-counts", choices=MISSING_POLICIES, default=defaults.missing_counts,
-                     help="Missing read-count policy (default: %(default)s).")
+                     help="Policy for missing counts (default: %(default)s). zero_alt imputes zero ALT "
+                          "at the regional median depth, favoring low CCF. Use unobserved to omit "
+                          "unavailable reads from the likelihood.")
     return parser
 
 

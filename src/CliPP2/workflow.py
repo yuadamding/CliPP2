@@ -34,8 +34,6 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
     """Publish the hard partition and return its separate model-selection score."""
     if not isinstance(config, FitConfig):
         raise TypeError("config must be a FitConfig.")
-    if progress_callback is not None and not callable(progress_callback):
-        raise TypeError("progress_callback must be callable or None.")
     output = Path(outdir)
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Output already exists; choose a new directory: {output}")

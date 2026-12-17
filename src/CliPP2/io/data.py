@@ -10,8 +10,6 @@ import numpy as np
 from ..config import validate_missing_counts
 from . import _identifier, _safe_tumor_id
 
-PURITY_MEAN_ATOL = 1e-10
-
 
 def readonly_array(value, *, dtype=None):
     """Detach arrays into immutable bytes-backed storage."""
@@ -115,7 +113,7 @@ class TumorData:
         if np.any((measured | self.count_imputed) & ~self.mapping_genuine):
             raise ValueError("Scientific observations require genuine, unambiguous single-state CN mapping")
         # Preprocessing availability is independent of eligibility and imputation.
-        available = self.count_observed & (self.total_counts > 0)
+        available = self.count_observed & self.mapping_genuine & (self.total_counts > 0)
         calls = np.full(shape, np.nan)
         failed = np.zeros(shape, dtype=bool)
         for j in np.flatnonzero(available.any(axis=0)):
