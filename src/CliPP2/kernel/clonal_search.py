@@ -1,4 +1,4 @@
-"""Enumerate occupied hard partitions and score each order independently."""
+"""Propose starts, select a qualified mixture by BIC and decode it once."""
 from collections.abc import Mapping
 from dataclasses import dataclass
 from numbers import Integral
@@ -6,28 +6,46 @@ from numbers import Integral
 import numpy as np
 
 from ..io.data import freeze_record
-from .clonal_mixture import CollapsedOrder, MixtureConvergenceError, OrderScore, fit_order_score, full_centers
+from .clonal_mixture import CollapsedOrder, MixtureConvergenceError, MixtureFit, OrderScore, fit_order, full_centers
 from .distance_set import (
     CollapsedPartition, DistanceConvergenceError, InfeasiblePartition, Partition,
-    fit_distance_set, penalty_schedule, refit_partition,
+    assign_occupied, fit_distance_set, occupancy_diagnostics, penalty_schedule, refit_partition,
 )
 
 
 @dataclass(frozen=True, slots=True)
 class SearchResult:
     best: Partition
-    score: OrderScore
+    mixture: MixtureFit
     diagnostics: Mapping
 
+    @property
+    def score(self):
+        return self.mixture.score
 
-def score_order(model, partition, **options):
+
+def occupied_map(model, fit):
+    """Minimize total lost log posterior, with a distinct representative for every label."""
+    joint, k = fit.log_joint, fit.score.k
+    if joint.shape != (model.n, k) or not np.isfinite(joint.max(axis=1)).all():
+        raise MixtureConvergenceError("Invalid selected mixture log masses")
+    cost = joint.max(axis=1, keepdims=True) - joint
+    labels = assign_occupied(cost)
+    support = np.zeros((k, model.r), dtype=bool)
+    np.logical_or.at(support, labels, model.observed)
+    return Partition(labels, fit.free_centers, support[1:], np.bincount(labels, minlength=k),
+                     None, occupancy_diagnostics(cost, labels))
+
+
+def _fit_partition(model, partition, **options):
     k = len(partition.counts)
     if k == 1:
         ll = float(model.log_clonal.sum())
         if not np.isfinite(-2. * ll):
             raise MixtureConvergenceError("Nonfinite all-clonal BIC")
-        return OrderScore(1, ll, 0, -2. * ll, 1.)
-    return fit_order_score(model, partition.free_centers, partition.counts / model.n, **options)
+        return MixtureFit(OrderScore(1, ll, 0, -2. * ll, 1.), np.empty((0, model.r)),
+                          np.ones(1), model.log_clonal[:, None])
+    return fit_order(model, partition.free_centers, partition.counts / model.n, **options)
 
 
 def _pilot_centers(model, k, weight=1.):
@@ -188,44 +206,41 @@ def _partitions(model, k, starts, details):
             yield record["start"], part
 
 
-def _evaluate_order(model, k, starts, options, pilot):
+def _evaluate_order(model, k, starts, options, pilots):
     details = []
     parts = list(_partitions(model, k, starts, details))
     summary = dict(k=k, starts=details, distinct_partitions=len(parts), valid_fits=0,
                    selected=False, bic=None, unavailable_reason=None, score_attempts=[])
     if not parts:
         summary["unavailable_reason"] = "No valid occupied partition"
-        return None, None, summary
+        return None, summary
 
-    # Choose the labels before scoring ANY start. The best likelihood can
-    # originate from a different start, or this hard winner's score can collapse.
-    name, output = min(parts, key=lambda p: (p[1].terminal_objective, p[1].labels.tobytes()))
-    summary.update(partition_start=name, terminal_objective=output.terminal_objective,
-                   clonal_size=int(output.counts[0]), **output.diagnostics)
+    # The terminal objective describes the proposals, not the selected estimator.
+    name, proposal = min(parts, key=lambda p: (p[1].terminal_objective, p[1].labels.tobytes()))
+    summary.update(partition_start=name, terminal_objective=proposal.terminal_objective)
     best = None
-    for name, part in (*parts, ("pilot", None)):
-        if part is None and k == 1:
-            break
+    for name, start in (*parts, *pilots):
         record = dict(start=name)
         summary["score_attempts"].append(record)
         try:
-            if part is None:
-                score = fit_order_score(model, pilot, np.full(k, 1./k), **options)
+            if isinstance(start, Partition):
+                fit = _fit_partition(model, start, **options)
             else:
-                score = score_order(model, part, **options)
+                fit = fit_order(model, start, np.full(k, 1./k), **options)
         except MixtureConvergenceError as exc:
             record.update(status="collapsed" if isinstance(exc, CollapsedOrder)
                           else "nonconverged", reason=str(exc))
             continue
+        score = fit.score
         summary["valid_fits"] += 1
         record.update(status="qualified", log_likelihood=score.log_likelihood)
-        if best is None or score.log_likelihood > best.log_likelihood:
-            best = score
+        if best is None or score.log_likelihood > best.score.log_likelihood:
+            best = fit
             summary.update(score_start=name, log_likelihood=score.log_likelihood,
                            df=score.df, bic=score.bic, clonal_weight=score.clonal_weight)
     if best is None:
         summary["unavailable_reason"] = "No qualified fixed-C likelihood fit"
-    return output, best, summary
+    return best, summary
 
 
 def search(model, *, max_clusters, progress_callback=None, max_iterations=2000,
@@ -244,30 +259,34 @@ def search(model, *, max_clusters, progress_callback=None, max_iterations=2000,
     # Each farthest-first sequence depends only on the points already selected.
     weighted = _pilot_centers(model, capacity, model.depth * model.scaling)
     pilot = _pilot_centers(model, capacity)
-    previous = winner = best = None
+    previous = best = None
     orders = []
     for k, current in enumerate(families, 1):
         starts = _starts(previous, current, levels, weighted[:k-1])
-        part, score, row = _evaluate_order(model, k, starts, options, pilot[:k-1])
+        pilots = (("pilot", pilot[:k-1]), ("pooled_pilot", previous[0])) if k > 1 else ()
+        fit, row = _evaluate_order(model, k, starts, options, pilots)
         previous = current
         orders.append(row)
-        if score is not None and (best is None or score.bic < best.bic):
-            winner, best = part, score  # Strict comparison favors smaller K on ties.
+        if fit is not None and (best is None or fit.score.bic < best.score.bic):
+            best = fit  # Strict comparison favors smaller K on ties.
+        del fit
         if progress_callback is not None:
             progress_callback(dict(operation="distance_set_order", k=k, bic=row["bic"],
                                    valid_fits=row["valid_fits"], unavailable_reason=row["unavailable_reason"],
-                                   best_bic=None if best is None else best.bic))
+                                   best_bic=None if best is None else best.score.bic))
 
     if best is None:
         reasons = sorted({entry["reason"] for row in orders
                           for entry in row["starts"] + row["score_attempts"] if "reason" in entry})
         raise MixtureConvergenceError(f"No qualified occupied clonal order: {reasons}")
-    orders[best.k - 1]["selected"] = True
+    best = best.public_order()
+    winner = occupied_map(model, best)
+    orders[best.score.k - 1]["selected"] = True
     covered = [row["k"] for row in orders if row["valid_fits"]]
     diagnostics = dict(requested_capacity=int(max_clusters), biological_capacity=capacity,
                        penalties=levels, orders=orders, covered_counts=covered,
                        incomplete_counts=[row["k"] for row in orders if not row["valid_fits"]],
                        mandatory_clonal=True, forced_all_clonal=capacity > 1 and covered == [1],
-                       selected_bic=best.bic, selected_biological_count=best.k,
+                       selected_bic=best.score.bic, selected_biological_count=best.score.k,
                        global_optimality_claimed=False)
     return SearchResult(winner, best, freeze_record(diagnostics))

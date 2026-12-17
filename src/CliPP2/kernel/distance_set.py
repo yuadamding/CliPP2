@@ -173,7 +173,7 @@ def solve_continuous_block(model, labels, k, penalty):
         max_mean_residual=float(np.max(np.abs(free - means), initial=0.)))
 
 
-def _occupancy(cost, labels):
+def occupancy_diagnostics(cost, labels):
     nearest = cost.argmin(axis=1)
     rows = np.arange(len(labels))
     excess = cost[rows, labels] - cost[rows, nearest]
@@ -195,7 +195,7 @@ def fit_distance_set(model, initial_centers, levels=None, *, seen=None):
         raise ValueError("Expected a nonempty positive finite penalty schedule")
     cost = squared_distances(model, model.pilots, initial_centers)
     labels = assign_occupied(cost)
-    initial = _occupancy(cost, labels)
+    initial = occupancy_diagnostics(cost, labels)
     sweeps = []
     profile_moves = 0
     mask = model.observed
@@ -236,7 +236,7 @@ def fit_distance_set(model, initial_centers, levels=None, *, seen=None):
             raise DistanceConvergenceError(f"Label sweeps exhausted at penalty {penalty:g}")
 
     diagnostics = dict(initial=initial, sweeps=tuple(sweeps), profile_moves=profile_moves,
-                       **residuals, **_occupancy(cost, labels),
+                       **residuals, **occupancy_diagnostics(cost, labels),
                        max_deviation=float(np.max(np.abs(x[mask] - centers[labels][mask]))))
     return labels, objective, diagnostics
 
@@ -253,10 +253,8 @@ def refit_partition(model, labels, k, terminal_objective=None, diagnostics=None)
     supported = np.empty_like(free, dtype=bool)
     for j in range(k - 1):
         group = labels == j + 1
-        indicator = group.astype(float)
         supported[j] = model.observed[group].any(axis=0)
-        for r in range(model.r):
-            free[j, r] = model.coordinate_mle(r, indicator, model.pooled_pilots[r])
+        free[j] = model.center_mle(group.astype(float), model.pooled_pilots)
     centers = full_centers(np.where(supported, free, np.nan))
 
     def equivalent(i, j):

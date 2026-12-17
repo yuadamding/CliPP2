@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 import numpy as np
 from scipy.sparse.csgraph import connected_components
@@ -11,10 +12,9 @@ from threadpoolctl import threadpool_limits
 
 from .config import FitConfig
 from .io.clonal_reporting import BiologicalAssignment, assign_biological, write_results
-from .io.data import freeze_record
 from .io.tumor_txt import load_tumor_txt
-from .kernel.clonal_mixture import ClonalModel
-from .kernel.clonal_search import OrderScore, search
+from .kernel.clonal_mixture import ClonalModel, MixtureFit
+from .kernel.clonal_search import search
 from .kernel.distance_set import Partition
 
 
@@ -27,10 +27,14 @@ class FitResult:
     input_mutations: int
     read_counts: Mapping
     partition: Partition
-    score: OrderScore
+    mixture: MixtureFit
     assignment: BiologicalAssignment
     search_diagnostics: Mapping
     output_paths: dict[str, Path]
+
+    @property
+    def score(self):
+        return self.mixture.score
 
 
 def _disconnected_regions(model, assignment):
@@ -54,7 +58,7 @@ def _disconnected_regions(model, assignment):
 
 
 def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=None):
-    """Publish the hard partition and return its separate model-selection score."""
+    """Publish occupied MAP labels and the centers of the BIC-selected mixture."""
     if not isinstance(config, FitConfig):
         raise TypeError("config must be a FitConfig.")
     output = Path(outdir)
@@ -68,8 +72,8 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
             selected = search(model, max_clusters=config.max_clusters,
                               progress_callback=progress_callback)
             assignment = assign_biological(model, selected.best)
-            diagnostics = freeze_record(dict(selected.diagnostics,
-                                             disconnected_regions=_disconnected_regions(model, assignment)))
+            links = MappingProxyType(_disconnected_regions(model, assignment))
+            diagnostics = MappingProxyType(dict(selected.diagnostics, disconnected_regions=links))
         paths = write_results(data.tumor_id, assignment, output)
     return FitResult(data.tumor_id, config, len(data.mutation_ids), data.read_count_report,
-                     selected.best, selected.score, assignment, diagnostics, paths)
+                     selected.best, selected.mixture, assignment, diagnostics, paths)

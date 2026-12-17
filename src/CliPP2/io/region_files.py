@@ -1,10 +1,13 @@
 """Adapt regional SNV/CNA/purity bundles to validated observation rows."""
 
 from bisect import bisect_right
+from itertools import pairwise
+from operator import itemgetter
 from pathlib import Path
 
 from . import TumorTxtError, _identifier, _safe_tumor_id
-from .tumor_txt import _check_normal_cn, _check_single_state, _flag, _purity, _read_counts, _read_text_table
+from .tumor_txt import (_check_alleles, _check_normal_cn, _check_single_state, _flag,
+                        _purity, _read_counts, _read_text_table)
 
 _FILES = ("snv.txt", "cna.txt", "purity.txt")
 _SNV_COLUMNS = ("chromosome_index", "position", "alt_count", "ref_count")
@@ -55,11 +58,7 @@ def _read_region(path, alleles):
                  _integer(row["position"], name=f"{path} position", minimum=1))
         if locus in observations:
             raise TumorTxtError(f"{path}: duplicate SNV locus {locus!r}.")
-        for field in ("REF", "ALT"):
-            base = row.get(field, ".").upper()
-            if base != "." and alleles.setdefault((locus, field), base) != base:
-                raise TumorTxtError(f"{path}: conflicting {field} at {locus[0]}:{locus[1]}; "
-                                    "use distinct canonical mutation IDs for different alleles.")
+        _check_alleles(row, alleles, f"{locus[0]}:{locus[1]}", path)
         observations[locus] = _read_counts(row, path, _integer)
 
     _, columns, rows = _read_text_table(path / "cna.txt", columns=_CNA_COLUMNS, canonical=False, allow_empty=True)
@@ -83,14 +82,12 @@ def _read_region(path, alleles):
         genuine = _flag(row, "mapping_genuine", "_mapping_genuine")
         intervals.setdefault(chrom, []).append((start, end, segment, major, minor, genuine))
 
-    indexed = {}
     for chrom, segments in intervals.items():
         segments.sort()
-        if any(right[0] <= left[1] for left, right in zip(segments, segments[1:])):
+        if any(right[0] <= left[1] for left, right in pairwise(segments)):
             raise TumorTxtError(f"{path}: overlapping CNA intervals on chromosome {chrom!r}; "
                                 "require one CN state per segment.")
-        indexed[chrom] = ([segment[0] for segment in segments], segments)
-    return purity, observations, indexed
+    return purity, observations, intervals
 
 
 def read_region_directory(path: Path):
@@ -102,15 +99,13 @@ def read_region_directory(path: Path):
     def rows():
         for sample, (purity, observations, intervals) in regions.items():
             for chrom, position in loci:
-                starts, segments = intervals.get(chrom, ([], []))
-                idx = bisect_right(starts, position) - 1
+                segments = intervals.get(chrom, ())
+                idx = bisect_right(segments, position, key=itemgetter(0)) - 1
                 if idx < 0 or position > segments[idx][1]:
                     raise TumorTxtError(f"{path}: input_missing CN segment for mutation {chrom}:{position} "
                                         f"in sample {sample!r}; supply an inclusive covering CNA interval.")
                 _, _, segment, major, minor, genuine = segments[idx]
-                alt, ref, observed, excluded = observations.get((chrom, position), (None, None, False, False))
-                yield dict(mutation_id=f"{chrom}:{position}", sample_id=sample, alt_count=alt,
-                           ref_count=ref, count_observed=observed, input_excluded=excluded, purity=purity,
-                           allele_a_cn=major, allele_b_cn=minor, mapping_genuine=genuine, segment_id=segment)
+                counts = observations.pop((chrom, position), (0, 0, False, False))
+                yield f"{chrom}:{position}", sample, purity, segment, (major, minor), counts, genuine
 
     return _safe_tumor_id(path.name), rows()

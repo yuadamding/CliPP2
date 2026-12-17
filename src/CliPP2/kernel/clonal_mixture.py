@@ -1,5 +1,5 @@
 """Joint CCF mixture conditional on fixed mutation–region multiplicities."""
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 import math
 
@@ -12,6 +12,7 @@ from ..io.data import TumorData, readonly_array
 from .scoring import WeightConvergenceError, fit_mixture_weights
 
 _CCF_EPS = 4. * np.finfo(float).eps
+_PLATEAU = 1e-10
 
 
 class MixtureConvergenceError(RuntimeError):
@@ -24,13 +25,36 @@ class CollapsedOrder(MixtureConvergenceError):
 
 @dataclass(frozen=True, slots=True)
 class OrderScore:
-    """Only the order score, never the auxiliary memberships or centers."""
+    """Likelihood and model-selection statistics for a qualified mixture."""
 
     k: int
     log_likelihood: float
     df: int
     bic: float
     clonal_weight: float
+
+
+@dataclass(frozen=True, slots=True)
+class MixtureFit:
+    """Qualified parameters and log masses, independent of the model's lifetime."""
+
+    score: OrderScore
+    free_centers: np.ndarray
+    weights: np.ndarray
+    log_joint: np.ndarray
+
+    def __post_init__(self):
+        for field in ("free_centers", "weights", "log_joint"):
+            object.__setattr__(self, field, readonly_array(getattr(self, field)))
+
+    @property
+    def posterior(self):
+        return np.exp(self.log_joint - logsumexp(self.log_joint, axis=1, keepdims=True))
+
+    def public_order(self):
+        free = np.argsort(-np.linalg.norm(self.free_centers, axis=1), kind="stable")
+        order = np.r_[0, 1 + free]
+        return MixtureFit(self.score, self.free_centers[free], self.weights[order], self.log_joint[:, order])
 
 
 def negligible_change(before, change):
@@ -74,7 +98,7 @@ def _fixed_multiplicity_coordinate(alt_mass, slopes, ref_mass):
 
         if score(1.) >= 0:
             return 1.
-        c = float(brentq(score, 0., 1., xtol=1e-15))
+        c = float(brentq(score, 0., 1., xtol=np.finfo(float).eps / 4.))
     # A true unit optimum can round just inside the box. Check its conditional
     # likelihood, not biological proximity; positive ALT already rules out zero.
     if c >= 1. - _CCF_EPS and np.any(slopes == 1.):
@@ -132,9 +156,7 @@ class ClonalModel:
             pilots = np.full_like(self.alt, np.nan)
             np.divide(self.alt, self.depth * self.scaling, out=pilots, where=self.observed)
             self.pilots = readonly_array(np.clip(pilots, 0., 1.))
-            all_rows = np.ones(self.n)
-            self.pooled_pilots = readonly_array(
-                [self.coordinate_mle(r, all_rows, fallback=.5) for r in range(self.r)])
+            self.pooled_pilots = readonly_array(self.center_mle(np.ones(self.n), np.full(self.r, .5)))
         except BaseException:
             with suppress(Exception):
                 self.close()
@@ -148,12 +170,12 @@ class ClonalModel:
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, *exc):
-        if exc_type is None:
+    def __exit__(self, exc_type, *_):
+        with suppress(Exception) if exc_type is not None else nullcontext():
             self.close()
-        else:
-            with suppress(Exception):
-                self.close()
+
+    def center_mle(self, weights, fallback):
+        return [self.coordinate_mle(r, weights, fallback[r]) for r in range(self.r)]
 
     def coordinate_mle(self, region, posterior, fallback):
         slopes, inverse = self._slopes[region]
@@ -241,12 +263,8 @@ def center_gradient(model, state):
 
 
 def _em(model, state):
-    new = state.centers.copy()
-    for k in range(len(new)):
-        posterior = state.posterior[:, 1+k]
-        for r in range(model.r):
-            new[k, r] = model.coordinate_mle(r, posterior, state.centers[k, r])
-    return new
+    return np.array([model.center_mle(state.posterior[:, k], center)
+                     for k, center in enumerate(state.centers, 1)])
 
 
 def _rescue(model, state, iterations, tolerance):
@@ -298,7 +316,14 @@ def _refine(model, state, maximum, tolerance):
         if iteration % 8 != 7:
             centers = _em(model, state)
             new = _evaluate(model, centers, state.posterior.mean(axis=0), optimize=False)
-        if new is None or new.log_likelihood <= state.log_likelihood + 1e-10:
+            # A rounded likelihood tie can hide an improvement in stationarity.
+            if abs(new.log_likelihood - state.log_likelihood) <= _PLATEAU:
+                with suppress(WeightConvergenceError, MixtureConvergenceError):
+                    trial = _evaluate(model, centers, new.weights, columns=new.columns)
+                    if (state.log_likelihood - trial.log_likelihood <= _PLATEAU
+                            and np.all(trial.weights > 0.) and center_gradient(model, trial)[1] <= tolerance):
+                        return trial
+        if new is None or new.log_likelihood <= state.log_likelihood + _PLATEAU:
             new = _rescue(model, state, min(32, maximum-iteration), tolerance)
         if new.log_likelihood >= state.log_likelihood:
             state = new
@@ -324,8 +349,8 @@ def _check_distinct(model, state):
         raise CollapsedOrder("Duplicate free or fixed clonal center")
 
 
-def fit_order_score(model, free_centers, initial_weights, *, max_iterations=2000, gradient_tolerance=1e-5):
-    """Score one fixed-clonal K>1 start, with no effect on the hard partition."""
+def fit_order(model, free_centers, initial_weights, *, max_iterations=2000, gradient_tolerance=1e-5):
+    """Fit and qualify one fixed-clonal K>1 start."""
     centers = np.asarray(free_centers, dtype=float)
     if (centers.ndim != 2 or not len(centers) or centers.shape[1] != model.r
             or not np.isfinite(centers).all() or np.any((centers < 0.) | (centers > 1.))):
@@ -365,4 +390,5 @@ def fit_order_score(model, free_centers, initial_weights, *, max_iterations=2000
     bic = -2.*ll + df*np.log(model.n)
     if not np.isfinite(bic):
         raise MixtureConvergenceError("Nonfinite mixture BIC")
-    return OrderScore(k, ll, df, float(bic), float(state.weights[0]))
+    score = OrderScore(k, ll, df, float(bic), float(state.weights[0]))
+    return MixtureFit(score, state.centers, state.weights, state.columns + np.log(state.weights))

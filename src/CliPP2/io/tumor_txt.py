@@ -2,6 +2,7 @@
 
 import csv
 import gzip
+from collections import deque
 from itertools import islice, product
 from pathlib import Path
 
@@ -16,17 +17,6 @@ SCHEMA_COLUMNS = (
     "mutation_id", "sample_id", "alt_count", "ref_count", "count_observed",
     "purity", "segment_id", "cn_state_id", "cn_state_fraction", "allele_a_cn", "allele_b_cn",
 )
-
-
-def _parse_metadata(line: str, *, path: Path, line_number: int) -> tuple[str, str]:
-    key, delimiter, value = line[2:].partition("=")
-    if not delimiter:
-        raise TumorTxtError(f"{path}:{line_number}: metadata must use ##key=value syntax.")
-    if not key or key != key.strip() or not value:
-        raise TumorTxtError(f"{path}:{line_number}: metadata keys and values must be nonempty.")
-    if any(character in key + value for character in "\t\r\n"):
-        raise TumorTxtError(f"{path}:{line_number}: metadata may not contain tabs or newlines.")
-    return key, value
 
 
 def _canonical_id(metadata, path):
@@ -46,7 +36,7 @@ def _canonical_id(metadata, path):
 
 
 def _read_text_table(path, *, columns=SCHEMA_COLUMNS, canonical=True, allow_empty=False):
-    metadata, header, rows = {}, None, []
+    metadata, header, rows = {}, None, deque()
     opener = gzip.open if path.suffix.lower() == ".gz" else open
     with opener(path, "rt", encoding="utf-8", newline="") as handle:
         for number, raw_line in enumerate(handle, 1):
@@ -56,7 +46,9 @@ def _read_text_table(path, *, columns=SCHEMA_COLUMNS, canonical=True, allow_empt
             if line.startswith("##"):
                 if not canonical or header is not None:
                     raise TumorTxtError(f"{path}:{number}: metadata must precede the canonical header.")
-                key, value = _parse_metadata(line, path=path, line_number=number)
+                key, _, value = line[2:].partition("=")
+                if not key or key != key.strip() or not value or any(c in line for c in "\t\r\n"):
+                    raise TumorTxtError(f"{path}:{number}: metadata must use nonempty ##key=value fields without tabs.")
                 if key in metadata:
                     raise TumorTxtError(f"{path}:{number}: duplicate metadata key {key!r}.")
                 metadata[key] = value
@@ -80,12 +72,17 @@ def _read_text_table(path, *, columns=SCHEMA_COLUMNS, canonical=True, allow_empt
                 raise TumorTxtError(f"{path}:{number}: expected {len(header)} tab-delimited fields, observed {len(values)}.")
             if "" in values:
                 raise TumorTxtError(f"{path}:{number}: missing values must be represented by '.'.")
-            rows.append(dict(zip(header, values)))
+            rows.append(values)
     if header is None:
         raise TumorTxtError(f"{path} does not contain a table header.")
     if not rows and not allow_empty:
         raise TumorTxtError(f"{path} does not contain any tumor rows.")
-    return _canonical_id(metadata, path) if canonical else None, header, rows
+
+    def records():
+        while rows:
+            yield dict(zip(header, rows.popleft()))
+
+    return _canonical_id(metadata, path) if canonical else None, header, records()
 
 
 def _nonnegative_integer(value, *, name):
@@ -126,16 +123,28 @@ def _flag(row, *names, default=True):
 
 def _read_counts(row, context, integer):
     observed = _flag(row, "count_observed")
-    alt, ref = (None if not observed and row[key] == "." else integer(row[key], name=f"{context} {key}")
+    alt, ref = (0 if not observed and row[key] == "." else integer(row[key], name=f"{context} {key}")
                 for key in ("alt_count", "ref_count"))
-    return alt, ref, observed, _flag(row, "input_excluded", default=False)
+    return alt, alt + ref, observed, _flag(row, "input_excluded", default=False)
 
 
-def _normalize_row(row, *, row_number):
+def _check_alleles(row, seen, mutation, context):
+    """Check each supplied REF/ALT alias; a dot supplies no identity evidence."""
+    for column, value in row.items():
+        field = column.upper()
+        if field in ("REF", "ALT") and value != ".":
+            base = value.upper()
+            if seen.setdefault((mutation, field), base) != base:
+                raise TumorTxtError(f"{context}: conflicting {field} at {mutation}; "
+                                    "use distinct canonical mutation IDs for different alleles.")
+
+
+def _normalize_row(row, alleles, *, row_number):
     context = f"row {row_number}"
     mutation_id = _identifier(row["mutation_id"], name=f"{context} mutation_id")
+    _check_alleles(row, alleles, mutation_id, context)
     sample_id = _identifier(row["sample_id"], name=f"{context} sample_id")
-    alt, ref, observed, excluded = _read_counts(row, context, _nonnegative_integer)
+    counts = _read_counts(row, context, _nonnegative_integer)
     purity = _purity(row["purity"], context)
     _check_normal_cn(row, context)
     _check_single_state(row, context)
@@ -144,27 +153,22 @@ def _normalize_row(row, *, row_number):
     if allele_a < 1 or allele_a >= 2**63 or allele_a < allele_b:
         raise TumorTxtError(f"{context} requires representable integer 1 <= allele_a_cn < 2**63 and allele_a_cn >= allele_b_cn.")
     segment_id = _identifier(row["segment_id"], name=f"{context} segment_id")
-    return dict(mutation_id=mutation_id, sample_id=sample_id, alt_count=alt, ref_count=ref,
-                count_observed=observed, input_excluded=excluded, mapping_genuine=_flag(row, "mapping_genuine", "_mapping_genuine"),
-                purity=purity, segment_id=segment_id, allele_a_cn=allele_a, allele_b_cn=allele_b)
+    genuine = _flag(row, "mapping_genuine", "_mapping_genuine")
+    return mutation_id, sample_id, purity, segment_id, (allele_a, allele_b), counts, genuine
 
 
 def _prepare(tumor_id, parsed, *, missing_counts):
     rows, segments, purities = {}, {}, {}
-    for row in parsed:
-        mutation, region = row["mutation_id"], row["sample_id"]
+    for mutation, region, purity, segment_id, pair, counts, genuine in parsed:
         unit = mutation, region
         if unit in rows:
             raise TumorTxtError(f"One canonical observation is required per mutation/sample pair: {unit!r}.")
-        segment = region, row["segment_id"]
-        pair = row["allele_a_cn"], row["allele_b_cn"]
+        segment = region, segment_id
         if segments.setdefault(segment, pair) != pair:
             raise TumorTxtError(f"CN pair is inconsistent within region/segment {segment!r}.")
-        if purities.setdefault(region, row["purity"]) != row["purity"]:
+        if purities.setdefault(region, purity) != purity:
             raise TumorTxtError(f"purity must be constant across sample {region!r}.")
-        row["alt_count"] = row["alt_count"] or 0
-        row["depth"] = row["alt_count"] + (row["ref_count"] or 0)
-        rows[unit] = row
+        rows[unit] = (*counts, *pair, genuine)
 
     mutations = tuple(sorted({mutation for mutation, _ in rows}))
     regions = tuple(sorted(purities))
@@ -173,19 +177,13 @@ def _prepare(tumor_id, parsed, *, missing_counts):
         missing = list(islice(absent, 5))
         raise TumorTxtError(f"Every mutation/sample pair must be represented; missing examples: {missing}.")
 
-    grid = [[rows[m, r] for r in regions] for m in mutations]
-
-    def column(name, dtype=float):
-        return np.array([[row[name] for row in cells] for cells in grid], dtype=dtype)
-
-    return TumorData(
-        tumor_id=tumor_id, mutation_ids=mutations, region_ids=regions,
-        alt_counts=column("alt_count"), total_counts=column("depth"),
-        purity=np.broadcast_to([purities[r] for r in regions], (len(mutations), len(regions))),
-        major_cn=column("allele_a_cn"), minor_cn=column("allele_b_cn"),
-        count_observed=column("count_observed", bool), missing_counts=missing_counts,
-        mapping_genuine=column("mapping_genuine", bool), input_excluded=column("input_excluded", bool),
-    )
+    dtype = [("alt_counts", float), ("total_counts", float), ("count_observed", bool),
+             ("input_excluded", bool), ("major_cn", float), ("minor_cn", float), ("mapping_genuine", bool)]
+    cells = map(rows.pop, product(mutations, regions))
+    grid = np.fromiter(cells, dtype=dtype, count=len(rows)).reshape(len(mutations), len(regions))
+    del rows, cells, segments
+    return TumorData(tumor_id, mutations, regions, purity=np.broadcast_to([purities[r] for r in regions], grid.shape),
+                     missing_counts=missing_counts, **{name: grid[name] for name in grid.dtype.names})
 
 
 def load_tumor_txt(path: str | Path, *, missing_counts=DEFAULT_MISSING_COUNTS) -> TumorData:
@@ -197,5 +195,6 @@ def load_tumor_txt(path: str | Path, *, missing_counts=DEFAULT_MISSING_COUNTS) -
         tumor_id, rows = read_region_directory(path)
     else:
         tumor_id, _, source = _read_text_table(path)
-        rows = (_normalize_row(row, row_number=n) for n, row in enumerate(source, 1))
+        alleles = {}
+        rows = (_normalize_row(row, alleles, row_number=n) for n, row in enumerate(source, 1))
     return _prepare(tumor_id, rows, missing_counts=missing_counts)

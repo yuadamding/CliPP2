@@ -40,7 +40,7 @@ class BiologicalAssignment:
 
 
 def assign_biological(model, partition):
-    """Permute occupied hard groups only; the auxiliary scorer has no role here."""
+    """Mask unsupported coordinates of the decoded mixture in public order."""
     free, supported = partition.free_centers, partition.supported
     z, counts = partition.labels, partition.counts
     k = len(counts)
@@ -52,13 +52,11 @@ def assign_biological(model, partition):
     if not np.isfinite(model.log_clonal[z == 0]).all():
         raise ValueError("Clonal label has no finite clonal evidence")
 
-    order = np.r_[0, 1 + np.argsort(-np.linalg.norm(free, axis=1), kind="stable")]
-    labels = np.argsort(order)[z]
-    centers = full_centers(np.where(supported, free, np.nan))[order]
-    ccf = centers[labels]
+    centers = full_centers(np.where(supported, free, np.nan))
+    ccf = centers[z]
     ccf[model.excluded] = np.nan
-    return BiologicalAssignment(model.mutation_ids, model.region_ids, np.arange(k), labels,
-                                centers, counts[order] / model.n, ccf, model.fixed_multiplicity)
+    return BiologicalAssignment(model.mutation_ids, model.region_ids, np.arange(k), z,
+                                centers, counts / model.n, ccf, model.fixed_multiplicity)
 
 
 def _rows(tumor, a, suffix):
