@@ -5,6 +5,7 @@ from importlib import import_module
 __version__ = "2.0.0"
 
 _EXPORTS = {
+    "ClonalityResult": ".clonality",
     "FitConfig": ".config",
     "FitResult": ".workflow",
     "SelectionUnresolved": ".kernel.clonal_search",

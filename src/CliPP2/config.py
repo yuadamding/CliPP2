@@ -5,6 +5,7 @@ from typing import Final
 
 DEVICES: Final = ("cpu", "cuda")
 SMF_MODES: Final = ("off", "high", "all")
+CLONALITY_MODES: Final = ("legacy", "raw-diploid", "raw-joint-diploid")
 DEFAULT_DEVICE: Final = "cpu"
 DEFAULT_MAX_CLUSTERS: Final = 20
 DEFAULT_MISSING_COUNTS: Final = "zero_alt"
@@ -34,6 +35,7 @@ class FitConfig:
     missing_counts: str = DEFAULT_MISSING_COUNTS
     device: str = DEFAULT_DEVICE
     smf_profile: str = "high"
+    clonality: str = "legacy"
 
     def __post_init__(self):
         _integer(self.max_clusters, "max_clusters")
@@ -45,5 +47,7 @@ class FitConfig:
         validate_device(self.device)
         if not isinstance(self.smf_profile, str) or self.smf_profile not in SMF_MODES:
             raise ValueError("smf_profile must be off, high or all.")
+        if not isinstance(self.clonality, str) or self.clonality not in CLONALITY_MODES:
+            raise ValueError(f"clonality must be one of {CLONALITY_MODES}.")
 
 __all__ = ["FitConfig"]

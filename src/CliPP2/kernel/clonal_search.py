@@ -294,6 +294,12 @@ def _k2_screen(model, row, c, *, profile=False):
     return rec
 
 
+def _point_parameters(model, point):
+    """Restore the (0, R) shape lost when an all-clonal witness is serialized."""
+    weights = np.asarray(point["weights"])
+    return np.asarray(point["centers"]).reshape(len(weights)-1, model.r), weights
+
+
 def _recovery_seeds(model, row):
     """Refine up to three distinct profile minima, retaining even failed-search witnesses."""
     point = row["best_feasible"]
@@ -311,7 +317,10 @@ def _recovery_seeds(model, row):
             if res.success and np.isfinite(res.fun):
                 yield f"profile_{j}", np.array([[res.x]]), np.full(2, .5)
     for name, trial in (("recovery", point), ("profile_best", row["best_feasible"])):
-        centers, weights = np.array(trial["centers"]), np.array(trial["weights"])
+        centers, weights = _point_parameters(model, trial)
+        if row["k"] == 1:
+            yield name, centers, weights  # _attempt uses the analytic fit.
+            return
         cols = model.log_columns(centers)
         try:
             profiled = weight_profile(cols, weights, row["floor"])
@@ -449,8 +458,7 @@ def search(model, *, max_clusters, progress_callback=None, max_iterations=2000,
 
     if _challenger is not None:
         # Re-enter ordinary recovery and CPU replay, never promote a diagnostic.
-        weights = np.asarray(_challenger["weights"])
-        free = np.asarray(_challenger["centers"])
+        free, weights = _point_parameters(model, _challenger)
         row = orders[len(weights)-1]
         _point(model, row, dict(start="profile"), free, weights, model.log_columns(free))
         row["profile_challenger"] = True
@@ -498,7 +506,7 @@ def search(model, *, max_clusters, progress_callback=None, max_iterations=2000,
     points = []
     for row in orders:
         if point := row.get("best_feasible"):
-            score = _replay(model, np.array(point["centers"]), np.array(point["weights"]))
+            score = _replay(model, *_point_parameters(model, point))
             point.update(replayed_score=score, gap=incumbent-score, tolerance=_tolerance(incumbent, score))
             points.append(point)
     strongest = min(points, key=lambda p: p["replayed_score"], default=None)

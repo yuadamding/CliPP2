@@ -1,11 +1,12 @@
 """One command for fixed-multiplicity clustering."""
 import argparse
+import csv
 import json
 from pathlib import Path
 import sys
 
 from . import __version__
-from .config import DEVICES, SMF_MODES, FitConfig
+from .config import CLONALITY_MODES, DEVICES, SMF_MODES, FitConfig
 
 
 def build_parser():
@@ -22,7 +23,7 @@ def build_parser():
                "and observed zero-depth pairs do not undergo this filter. "
                "Distance-to-set and direct starts compete by mixture BIC at fixed multiplicities. "
                "Report the fitted centers and occupied MAP assignments, counting assigned mutations "
-               "for cluster sizes. Cluster 0 has CCF 1 in every region. Primary sMF averages "
+               "for cluster sizes. Cluster 0 has CCF 1 in every region. Legacy primary sMF averages "
                "subclonal posterior probabilities, not hard labels. Unresolved selection "
                "exits with code 3 without writing result tables.")
     inputs = fit.add_mutually_exclusive_group(required=True)
@@ -32,9 +33,19 @@ def build_parser():
                              "with major CN >= 1 in every region, even when reads are missing.")
     inputs.add_argument("--input-file", type=Path, help="Canonical tumor TSV, optionally gzip-compressed.")
     fit.add_argument("--output-dir", type=Path, required=True, help="New directory for results.")
-    fit.add_argument("--diagnostics-json", action="store_true",
-                     help="Print fit, support and assignment diagnostics as JSON on stdout instead of text.")
+    report = fit.add_mutually_exclusive_group()
+    report.add_argument("--diagnostics-json", action="store_true",
+                        help="Print fit, support and assignment diagnostics as JSON on stdout instead of text.")
+    report.add_argument("--clonality-tsv", action="store_true",
+                        help="Print selective SNV calls to stdout instead of text. Requires a raw clonality mode.")
     defaults = FitConfig()
+    fit.add_argument("--clonality", choices=CLONALITY_MODES, default=defaults.clonality,
+                     help="Default: legacy. Use raw-diploid for one region or raw-joint-diploid for multiple "
+                          "predeclared regions. Both assert complete measured pre-CP counts (no prior variant "
+                          "selection), CN 1/1, known purity and common depth within each region, iid shared "
+                          "binary labels and conditionally independent binomial reads with one free CCF vector. "
+                          "Research only: KL prediction, projected posterior; primary sMF is null if unavailable or imprecise. "
+                          "Use --diagnostics-json for bounds and calls. Cluster TSVs stay occupied MAP.")
     fit.add_argument("--smf-profile", choices=SMF_MODES, default=defaults.smf_profile,
                      help="Profile clonal mixture weight in high or weak-clonal fits, all fits, "
                           "or none (default: %(default)s). Evidence is not calibrated. "
@@ -50,16 +61,29 @@ def build_parser():
     return parser
 
 
+def _print_calls(result):
+    binary = result.binary_clonality
+    table = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
+    table.writerow(("tumor_id", "mutation_id", "raw_p_subclonal", "p_lower", "p_upper", "call", "reason"))
+    for i, key in enumerate(binary.mutation_ids):
+        table.writerow((result.tumor_id, key, binary.raw_p_subclonal[i],
+                        "NA" if binary.p_lower is None else binary.p_lower[i],
+                        "NA" if binary.p_upper is None else binary.p_upper[i], binary.call[i], binary.reason[i]))
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.clonality_tsv and args.clonality == "legacy":
+        parser.error("--clonality-tsv requires a raw clonality mode")
     if args.input_dir is not None and not args.input_dir.is_dir():
         parser.error(f"--input-dir must name an existing directory: {args.input_dir}")
     if args.input_file is not None and not args.input_file.is_file():
         parser.error(f"--input-file must name an existing file: {args.input_file}")
     try:
         config = FitConfig(max_clusters=args.max_clusters, cpu_threads=args.cpu_threads,
-                           missing_counts=args.missing_counts, device=args.device, smf_profile=args.smf_profile)
+                           missing_counts=args.missing_counts, device=args.device, smf_profile=args.smf_profile,
+                           clonality=args.clonality)
     except ValueError as error:
         parser.error(str(error))
     from .workflow import InfeasiblePartition, SelectionUnresolved, run_workflow
@@ -75,6 +99,8 @@ def main(argv=None):
     if args.diagnostics_json:
         print(result.diagnostics_json())
         return
+    if args.clonality_tsv:
+        return _print_calls(result)
     print(f"{result.tumor_id}: fitted {len(result.assignment.mutation_ids)}/{result.input_mutations} mutations; "
           f"{result.read_counts['unmeasured_mutations']} without measured reads; "
           f"{result.read_counts['empirical_cp_excluded_mutations']} excluded by empirical CP; "
@@ -82,7 +108,14 @@ def main(argv=None):
           f"{result.read_counts['imputed_pairs']} input pairs imputed.")
     summary, occupancy = result.summary, result.partition.diagnostics
     primary = summary["smf_primary"]
-    print(f"Selection: {summary['selection_status']}; raw primary sMF (posterior): "
+    title = "raw primary sMF (posterior)"
+    if binary := result.binary_clonality:
+        title = "selective sMF (research)"
+        print(f"Clonality v1: {binary.estimate_reason}; retained sMF interval: {binary.smf_interval}; "
+              f"raw posterior sMF: {summary['smf_posterior']:.8g}; calls: {summary['call_counts']}.")
+        if binary.clonal_map_impossible:
+            print("No CP-eligible count can win clonal MAP under the fitted weights and centers.")
+    print(f"Selection: {summary['selection_status']}; {title}: "
           f"{'NA' if primary is None else format(primary, '.8g')}; "
           f"hard: {summary['smf_hard']:.8g}; weight: {summary['smf_weight']:.8g}; "
           f"clonal floor active: {summary['floor_active']}; occupancy edits: {occupancy['forced_labels']}.")

@@ -11,7 +11,7 @@ from scipy.special import logsumexp, xlog1py, xlogy
 
 from .clonal_mixture import (
     MixtureConvergenceError, clonal_slope, constrained_weights, full_centers, mixture_duplicates,
-    refine_profile,
+    order_score, refine_profile,
 )
 from .clonal_search import _pilot_centers, _record_point, _tolerance
 from .smf_bounds import evidence_bounds
@@ -23,7 +23,7 @@ _NUMERICAL = (ArithmeticError, ValueError, RuntimeError, np.linalg.LinAlgError)
 
 
 class ProfileChallenger(Exception):
-    """Only a feasible physical, same-order contradiction may request recovery."""
+    """Only a feasible physical contradiction at its positive order may request recovery."""
 
     def __init__(self, point):
         self.point = point
@@ -130,14 +130,18 @@ class _Point:
             raise MixtureConvergenceError("Infeasible profile iterate")
         if self.best is None or ll > self.best[0]:
             self.best = ll, free.copy(), weights.copy(), self.name
-        # A better limiting solution can hide a distinct, feasible challenger.
-        if (self.q != 0. and len(weights) == self.fit.score.k and np.all(weights > 0.)
-                and ll > self.fit.score.log_likelihood
-                and 2.*(ll-self.fit.score.log_likelihood) > _tolerance(self.fit.score.bic, self.fit.score.bic)
-                and (self.challenger is None or ll > self.challenger[0])):
-            point = _admissible_challenger(self.model, self.fit, free, weights, self.name)
-            if point:
-                self.challenger = ll, point
+        # The profile maximizes likelihood, but a lower-order witness can
+        # contradict selection even with a worse likelihood. Never change the
+        # optimizer's support: zero-weight components may still re-enter.
+        if weights[0] < 1./self.model.n:
+            return
+        k = int(np.count_nonzero(weights))
+        score = order_score(self.model, k, ll, weights[0]).bic
+        if self.fit.score.bic-score <= _tolerance(score, self.fit.score.bic):
+            return
+        point = _admissible_challenger(self.model, self.fit, free, weights, self.name)
+        if point and (self.challenger is None or point["score"] < self.challenger["score"]):
+            self.challenger = point
 
     def start(self, name, free, weights):
         if self.q is None:
@@ -189,7 +193,7 @@ class _Point:
 
     def record(self):
         if self.challenger is not None:
-            raise ProfileChallenger(self.challenger[1])
+            raise ProfileChallenger(self.challenger)
         info = dict(attempts=self.attempts, failures=self.failures, evaluations=self.evaluations)
         if self.best is None:
             return dict(info, q=self.q, status="failed", reason="no_feasible_point", log_likelihood=None)
@@ -206,6 +210,12 @@ class _Point:
 
 def _admissible_challenger(model, fit, free, weights, name):
     if weights[0] < 1./model.n:
+        return None
+    # Remove only exact zeros. Recheck distinctness and occupied support on
+    # the surviving columns, never borrowing a representative from a dead one.
+    live = weights != 0.
+    free, weights = free[live[1:]], weights[live]
+    if len(weights) > min(fit.score.k, model.n):
         return None
     ll, cols, post = _replay(model, free, weights)
     pairs = mixture_duplicates(model, full_centers(free), weights, cols, ll, post)

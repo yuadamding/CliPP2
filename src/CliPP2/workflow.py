@@ -13,6 +13,7 @@ from scipy.sparse.csgraph import connected_components
 from threadpoolctl import threadpool_limits
 
 from . import __version__
+from .clonality import SCHEMA, ClonalityResult, decide
 from .config import FitConfig
 from .io.clonal_reporting import BiologicalAssignment, assign_biological, write_results
 from .io.data import freeze_record
@@ -61,6 +62,7 @@ class FitResult:
     search_diagnostics: Mapping
     output_paths: dict[str, Path]
     smf_profile: Mapping
+    binary_clonality: ClonalityResult | None = None
 
     @property
     def score(self):
@@ -68,10 +70,14 @@ class FitResult:
 
     @property
     def summary(self):
-        """Posterior sMF and its weight, MAP and occupied-label comparators."""
-        return dict(_smf_summary(self.mixture.posterior, self.mixture.weights,
-                                 self.mixture.log_joint.argmax(axis=1), self.assignment.labels,
-                                 self.search_diagnostics), smf_high_status=self.smf_profile["status"])
+        """Legacy posterior or opt-in selective primary, plus raw comparators."""
+        result = _smf_summary(self.mixture.posterior, self.mixture.weights,
+                              self.mixture.log_joint.argmax(axis=1), self.assignment.labels,
+                              self.search_diagnostics)
+        result["smf_high_status"] = self.smf_profile["status"]
+        if self.binary_clonality is not None:
+            result.update(self.binary_clonality.summary())
+        return result
 
     def diagnostics_json(self):
         """Serialize the fitted state without adding any files to the output directory."""
@@ -88,8 +94,14 @@ class FitResult:
         rows = np.arange(len(joint))
         ordinary, labels = joint.argmax(axis=1), self.assignment.labels
         posterior = self.mixture.posterior
+        config = asdict(self.config)
+        extra = {}
+        if self.binary_clonality is None:
+            config.pop("clonality")
+        else:
+            extra["binary_clonality"] = asdict(self.binary_clonality)
         return json.dumps(dict(
-            version=__version__, package_sha256=_package_sha256(), config=asdict(self.config),
+            version=__version__, package_sha256=_package_sha256(), config=config, **extra,
             **self.summary, smf_profile=self.smf_profile,
             tumor_id=self.tumor_id, input_mutations=self.input_mutations, reads=self.read_counts,
             region_ids=self.assignment.region_ids, score=asdict(self.score), search=self.search_diagnostics,
@@ -171,7 +183,14 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
                                      smf_high_status="not_assessed",
                                      smf_profile=dict(status="not_assessed", reason="unqualified_selection"),
                                      smf_hard=None, smf_map=None)
+                if config.clonality == "legacy":
+                    error.summary["config"].pop("clonality")
+                else:
+                    error.summary.update(clonality_schema=SCHEMA, smf_estimate=None, smf_interval=None,
+                                         estimate_reason="unqualified_selection", binary_clonality=None)
                 raise
+            decisions = (None if config.clonality == "legacy"
+                         else decide(data, model, selected, config.clonality))
             assignment = assign_biological(model, selected.best)
             links = MappingProxyType(_disconnected_regions(model, assignment))
             support = _support(model, assignment, selected.mixture.posterior)
@@ -180,4 +199,5 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
                                                 support=support, purity=MappingProxyType(purity)))
         paths = write_results(data.tumor_id, assignment, output)
     return FitResult(data.tumor_id, config, len(data.mutation_ids), data.read_count_report,
-                     selected.best, selected.mixture, assignment, diagnostics, paths, freeze_record(profile))
+                     selected.best, selected.mixture, assignment, diagnostics, paths, freeze_record(profile),
+                     decisions)

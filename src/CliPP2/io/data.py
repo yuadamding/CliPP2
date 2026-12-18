@@ -65,6 +65,7 @@ class TumorData:
     read_count_report: Mapping = field(default_factory=dict)
     missing_counts: InitVar[str] = DEFAULT_MISSING_COUNTS
     fixed_multiplicity: np.ndarray = field(init=False, repr=False)
+    empirical_cp_failed: np.ndarray = field(init=False, repr=False)
     empirical_cp_excluded: np.ndarray = field(init=False, repr=False)
 
     def __post_init__(self, missing_counts):
@@ -121,6 +122,7 @@ class TumorData:
                 self.minor_cn[idx], self.purity[0, j])
         object.__setattr__(self, "fixed_multiplicity", readonly_array(calls))
         failed &= ~self.input_excluded
+        object.__setattr__(self, "empirical_cp_failed", readonly_array(failed))
         excluded = failed.any(axis=1)
         object.__setattr__(self, "empirical_cp_excluded", readonly_array(excluded))
         has_measurement = measured.any(axis=1)
