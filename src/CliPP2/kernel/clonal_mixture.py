@@ -82,13 +82,16 @@ def full_centers(free):
 
 def duplicate_centers(centers, equivalent):
     """Check machine-close pairs only; a missing coordinate cannot establish equality."""
+    return next(_duplicates(centers, equivalent), None) is not None
+
+
+def _duplicates(centers, equivalent):
     for j in range(1, len(centers)):
         near = (np.abs(centers[:j] - centers[j]) <= _PAIR_EPS).all(axis=1)
         for i in np.flatnonzero(near):
             # Either free center can come first. Never replace fixed center 0.
             if np.array_equal(centers[i], centers[j]) or (equivalent(i, j) and (i == 0 or equivalent(j, i))):
-                return True
-    return False
+                yield i, j
 
 
 def _fixed_multiplicity_coordinate(alt_mass, slopes, ref_mass):
@@ -243,13 +246,24 @@ def at_floor(weight, floor):
     return bool(weight <= floor + _PAIR_EPS) if floor else bool(weight == 0.)
 
 
-def constrained_weights(initial, floor):
+def constrained_weights(initial, floor=None, *, fixed_q=None):
     """EM weight M-step (also projects an initial vector), preserving free ratios."""
     weights = np.asarray(initial, dtype=float)
     total = weights.sum()
-    if (not 0. <= floor < 1. or weights.ndim != 1 or not np.isfinite(total)
+    if (weights.ndim != 1 or not np.isfinite(total)
             or total <= 0. or np.any(weights < 0.)):
         raise ValueError("Invalid clonal bound or initial mixture weights")
+    if fixed_q is not None:
+        if floor is not None or not 0. <= fixed_q <= 1. or len(weights) < 2:
+            raise ValueError("fixed_q must be in [0,1] with free components and no floor")
+        free = weights[1:]
+        mass = free.sum()
+        v = free / mass if mass else np.full(len(free), 1. / len(free))
+        return np.r_[fixed_q, (1. - fixed_q) * v]
+    if floor is None:
+        floor = 0.
+    if not 0. <= floor < 1.:
+        raise ValueError("Invalid clonal bound")
     weights = weights / total
     if weights[0] < floor:
         weights[0] = floor
@@ -257,8 +271,28 @@ def constrained_weights(initial, floor):
     return weights
 
 
-def weight_profile(columns, initial, floor, *, diagnostics=None):
-    """Optimize on the simplex for q, returning physical pi = b e0 + (1-b)q."""
+def weight_profile(columns, initial, floor=None, *, fixed_q=None, diagnostics=None):
+    """Optimize physical weights under a clonal lower bound OR an equality."""
+    if fixed_q is not None:
+        seed = constrained_weights(initial, fixed_q=fixed_q, floor=floor)
+        if columns.shape[1] != len(seed):
+            raise ValueError("One initial weight is required per column")
+        if diagnostics is not None:
+            diagnostics.update(weight_gap=0., active_gap=0.)
+        if fixed_q == 1.:
+            if not np.isfinite(columns[:, 0]).all():
+                raise MixtureConvergenceError("Clonal endpoint cannot explain every mutation")
+            return seed
+        # No residual clonal column: unlike a floor, q cannot grow. Only
+        # the simplex sees the transformed columns, never the responsibilities.
+        transformed = columns[:, 1:]
+        if fixed_q:
+            transformed = np.logaddexp(math.log(fixed_q) + columns[:, :1],
+                                       math.log1p(-fixed_q) + transformed)
+        if not np.isfinite(transformed).any(axis=1).all():
+            raise MixtureConvergenceError("Fixed clonal mass leaves a mutation unexplained")
+        v = fit_mixture_weights(transformed, seed[1:], diagnostics=diagnostics)
+        return np.r_[fixed_q, (1. - fixed_q) * v]
     if not floor:
         return fit_mixture_weights(columns, initial, diagnostics=diagnostics)
     seed = constrained_weights(initial, floor)
@@ -272,17 +306,22 @@ def weight_profile(columns, initial, floor, *, diagnostics=None):
     return weights
 
 
-def _evaluate(model, centers, weights, *, optimize=True, columns=None, floor=None,
+def _evaluate(model, centers, weights, *, optimize=True, columns=None, floor=None, fixed_q=None,
               observe=None, diagnostics=None):
+    if fixed_q is not None and (floor is not None or not 0. <= fixed_q <= 1.):
+        raise ValueError("fixed_q must be in [0,1] and cannot be combined with floor")
+    if not optimize:
+        weights = np.asarray(weights, dtype=float)
     if columns is None:
         columns = model.log_columns(centers)
     if not np.isfinite(columns).any(axis=1).all():
         raise MixtureConvergenceError("Mixture cannot explain every informative mutation")
     if optimize:
-        weights = weight_profile(columns, weights, floor or 0., diagnostics=diagnostics)
-    elif floor is None:  # Unbounded conditional-emission oracles may pass relative masses.
+        weights = weight_profile(columns, weights, floor, fixed_q=fixed_q, diagnostics=diagnostics)
+    elif floor is None and fixed_q is None:  # Unbounded oracles may pass relative masses.
         weights = constrained_weights(weights, 0.)
-    elif (weights[0] < floor or np.any(weights < 0.) or not abs(weights.sum() - 1.) <= 1e-12):
+    elif ((weights[0] != fixed_q if fixed_q is not None else weights[0] < floor)
+          or np.any(weights < 0.) or not abs(weights.sum() - 1.) <= 1e-12):
         raise MixtureConvergenceError("Infeasible physical mixture weights")
     with np.errstate(divide="ignore"):
         joint = columns + np.log(weights)
@@ -294,7 +333,7 @@ def _evaluate(model, centers, weights, *, optimize=True, columns=None, floor=Non
         observe(centers, weights, columns, ll)
     if diagnostics is not None:
         diagnostics.update(last_ll=ll, clonal_weight=float(weights[0]), min_free_weight=float(weights[1:].min()),
-                           floor_active=at_floor(weights[0], floor), weights_profiled=optimize)
+                           floor_active=fixed_q is None and at_floor(weights[0], floor), weights_profiled=optimize)
     return _Evaluation(centers, columns, weights, ll, rows, np.exp(joint - rows[:, None]), optimize)
 
 
@@ -359,8 +398,8 @@ def _rescue(model, state, iterations, tolerance, evaluate):
     return evaluate(model, best.centers, state.weights, columns=best.columns)
 
 
-def _refine(model, state, maximum, tolerance, *, evaluate=None, floor=0., diagnostics=None):
-    evaluate = evaluate or _evaluate
+def _refine(model, state, maximum, tolerance, *, evaluate=None, floor=None, fixed_q=None, diagnostics=None):
+    evaluate = evaluate or partial(_evaluate, floor=floor, fixed_q=fixed_q, diagnostics=diagnostics)
     record = diagnostics if diagnostics is not None else {}
     for iteration in range(maximum + 1):
         gradient, residual = center_gradient(model, state)
@@ -396,14 +435,15 @@ def _refine(model, state, maximum, tolerance, *, evaluate=None, floor=0., diagno
                 # Reprofile on the full emission matrix so lost terms may re-enter.
                 new = evaluate(model, centers, state.weights)
             else:
-                new = evaluate(model, centers, constrained_weights(masses, floor), optimize=False)
+                weights = constrained_weights(masses, floor, fixed_q=fixed_q)
+                new = evaluate(model, centers, weights, optimize=False)
             # A rounded likelihood tie can hide an improvement in stationarity.
             if abs(new.log_likelihood - state.log_likelihood) <= _PLATEAU:
                 with suppress(WeightConvergenceError, MixtureConvergenceError):
                     trial = evaluate(model, centers, new.weights, columns=new.columns)
                     if state.log_likelihood - trial.log_likelihood <= _PLATEAU:
                         trial_residual = center_gradient(model, trial)[1]
-                        if np.all(trial.weights > 0.) and trial_residual <= tolerance:
+                        if (fixed_q is not None or np.all(trial.weights > 0.)) and trial_residual <= tolerance:
                             record["center_residual"] = trial_residual
                             return trial
                         # Strict boundary checks can still make progress on a
@@ -418,22 +458,28 @@ def _refine(model, state, maximum, tolerance, *, evaluate=None, floor=0., diagno
     raise MixtureConvergenceError(f"Free centers failed projected stationarity: residual={residual:.3g}")
 
 
-def _check_distinct(model, state):
-    centers = full_centers(state.centers)
-
+def mixture_duplicates(model, centers, weights, columns, ll, posterior):
+    """Same likelihood-preserving duplicate test for selection and profile closure."""
     def equivalent(i, j):
         delta = model.log_ratio(centers[j], centers[i])
         if np.all(np.abs(delta) < .5):
-            change = np.log1p(state.posterior[:, j] * np.expm1(delta)).sum()
+            change = np.log1p(posterior[:, j] * np.expm1(delta)).sum()
         else:
             # A boundary component can gain support even when its posterior was zero.
-            logs = np.log(state.weights)
-            joint = state.columns + logs
-            joint[:, j] = state.columns[:, i] + logs[j]
-            change = logsumexp(joint, axis=1).sum() - state.log_likelihood
-        return negligible_change(state.log_likelihood, change)
+            with np.errstate(divide="ignore"):
+                logs = np.log(weights)
+            joint = columns + logs
+            joint[:, j] = columns[:, i] + logs[j]
+            change = logsumexp(joint, axis=1).sum() - ll
+        return negligible_change(ll, change)
 
-    if duplicate_centers(centers, equivalent):
+    return _duplicates(centers, equivalent)
+
+
+def _check_distinct(model, state):
+    pairs = mixture_duplicates(model, full_centers(state.centers), state.weights,
+                               state.columns, state.log_likelihood, state.posterior)
+    if next(pairs, None) is not None:
         raise CollapsedOrder("Duplicate free or fixed clonal center")
 
 
@@ -473,34 +519,85 @@ def canonical_seed(centers, weights):
     return centers[order], weights / weights.sum()
 
 
-def fit_order(model, free_centers, initial_weights, *, max_iterations=2000,
-              gradient_tolerance=1e-5, diagnostics=None, floor=None, observe=None):
-    """Fit and qualify one fixed-clonal K>1 start."""
+def _start(model, free_centers, initial_weights, floor, fixed_q, audit, observe):
+    """Shared constrained seed and numerical optimizer; no model-selection gates."""
     centers = np.asarray(free_centers, dtype=float)
     if (centers.ndim != 2 or not len(centers) or centers.shape[1] != model.r
             or not np.isfinite(centers).all() or np.any((centers < 0.) | (centers > 1.))):
         raise ValueError("Initial free centers must be finite (K-1) by R CCFs in [0, 1]")
+    weights = np.asarray(initial_weights, dtype=float)
+    if (weights.shape != (1+len(centers),) or not np.isfinite(weights).all() or np.any(weights < 0.)
+            or not np.isclose(weights.sum(), 1., atol=1e-12, rtol=0.)):
+        raise ValueError("Initial mixture weights must lie on the probability simplex")
+    centers, weights = canonical_seed(centers, constrained_weights(weights, floor, fixed_q=fixed_q))
+    audit.update(floor=floor, iterations=0)
+    evaluate = partial(_evaluate, floor=floor, fixed_q=fixed_q, observe=observe, diagnostics=audit)
+    refine = partial(_refine, evaluate=evaluate, floor=floor, fixed_q=fixed_q, diagnostics=audit)
+    try:
+        seed = evaluate(model, centers, weights)
+    except MixtureConvergenceError:
+        if fixed_q == 1.:
+            raise
+        # An infeasible seed is not a restriction on free CCFs.
+        seed = evaluate(model, (centers+.5)/2., weights)
+    return seed, refine
+
+
+def _check_direction(state, floor, audit):
+    # Scaled directional derivative for increasing pi0. At its lower bound
+    # the score may be negative, even though the reserved mass is positive.
+    c0 = float(state.weights[0])
+    direction = float(state.posterior[:, 0].mean() / c0 - 1.)
+    audit["clonal_direction"] = direction
+    if (direction if at_floor(c0, floor) else abs(direction)) > 1e-8 + _PAIR_EPS * np.abs(state.rows).max():
+        raise MixtureConvergenceError("Clonal weight violates directional stationarity")
+
+
+def clonal_slope(q, clonal, rows):
+    """Partial derivative at fixed conditional proportions, including the zero face."""
+    if q < 1.:
+        with np.errstate(over="ignore"):
+            value = float(np.expm1(clonal-rows).sum()/(1.-q))
+        if math.isfinite(value):
+            return value
+    return None
+
+
+def refine_profile(model, centers, weights, *, fixed_q=None, floor=None, diagnostics=None, observe=None):
+    """Refit all nuisance parameters on the diagnostic closure, not for publication."""
+    if (fixed_q is None) == (floor is None):
+        raise ValueError("Supply either fixed_q or floor")
+    audit = diagnostics if diagnostics is not None else {}
+    audit.update(fixed_q=fixed_q, evaluations=0)
+    audit.pop("clonal_direction", None)
+
+    def record(*args):
+        audit["evaluations"] += 1
+        if observe is not None:
+            observe(*args)
+
+    seed, refine = _start(model, centers, weights, floor, fixed_q, audit, record)
+    state = refine(model, seed, 2000, _BOUNDARY_TOL)
+    q = float(state.weights[0])
+    if fixed_q is None and q > 0.:
+        _check_direction(state, floor, audit)
+    # Equality profiles have a free slope in q, not a stationarity gate.
+    # At q=1 the normalized free weights (and hence that slope) are undefined.
+    audit["q_derivative"] = clonal_slope(q, state.columns[:, 0], state.rows)
+    return state
+
+
+def fit_order(model, free_centers, initial_weights, *, max_iterations=2000,
+              gradient_tolerance=1e-5, diagnostics=None, floor=None, observe=None):
+    """Fit and qualify one fixed-clonal K>1 start."""
     if (type(max_iterations) is not int or max_iterations < 1
             or not np.isfinite(gradient_tolerance) or gradient_tolerance <= 0.):
         raise ValueError("Positive mixture iteration limit and gradient tolerance required")
-    k = 1 + len(centers)
-    weights = np.asarray(initial_weights, dtype=float)
-    if (weights.shape != (k,) or not np.isfinite(weights).all() or np.any(weights < 0.)
-            or not np.isclose(weights.sum(), 1., atol=1e-12, rtol=0.)):
-        raise ValueError("Initial mixture weights must lie on the probability simplex")
     floor = 1. / model.n if floor is None else float(floor)
-    centers, weights = canonical_seed(centers, constrained_weights(weights, floor))
     audit = diagnostics if diagnostics is not None else {}
-    audit.update(floor=floor, iterations=0)
-    evaluate = partial(_evaluate, floor=floor, observe=observe, diagnostics=audit)
-    refine = partial(_refine, evaluate=evaluate, floor=floor, diagnostics=audit)
     failure = "infeasible_support"
     try:
-        try:
-            seed = evaluate(model, centers, weights)
-        except MixtureConvergenceError:
-            # An infeasible seed is not a restriction on free CCFs.
-            seed = evaluate(model, (centers+.5)/2., weights)
+        seed, refine = _start(model, free_centers, initial_weights, floor, None, audit, observe)
         failure = "center_solver"
         state = refine(model, seed, max_iterations, gradient_tolerance)
         # Log masses, not a potentially underflowed posterior, decide ordinary MAP.
@@ -532,17 +629,12 @@ def fit_order(model, free_centers, initial_weights, *, max_iterations=2000,
         if np.any(state.weights[1:] <= 0.):
             failure = "zero_free_weight"
             raise CollapsedOrder("Zero-weight free component")
-        # Scaled directional derivative for increasing pi0. At its lower bound
-        # the score may be negative, even though the reserved mass is positive.
-        direction = float(state.posterior[:, 0].mean() / c0 - 1.)
-        audit["clonal_direction"] = direction
-        if (direction if active else abs(direction)) > 1e-8 + _PAIR_EPS * np.abs(state.rows).max():
-            raise MixtureConvergenceError("Clonal weight violates directional stationarity")
+        _check_direction(state, floor, audit)
         failure = "duplicate_center"
         _check_distinct(model, state)
         if weak and diagnostics is not None:
             audit.update(_boundary_check(model, state.columns, state.log_likelihood))
-        score = order_score(model, k, state.log_likelihood, c0)
+        score = order_score(model, len(state.weights), state.log_likelihood, c0)
     except (WeightConvergenceError, MixtureConvergenceError) as exc:
         audit["failure_kind"] = failure if isinstance(exc, MixtureConvergenceError) else "weight_solver"
         if "retry_tolerance" in audit:

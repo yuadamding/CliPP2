@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 from . import __version__
-from .config import DEVICES, FitConfig
+from .config import DEVICES, SMF_MODES, FitConfig
 
 
 def build_parser():
@@ -35,6 +35,10 @@ def build_parser():
     fit.add_argument("--diagnostics-json", action="store_true",
                      help="Print fit, support and assignment diagnostics as JSON on stdout instead of text.")
     defaults = FitConfig()
+    fit.add_argument("--smf-profile", choices=SMF_MODES, default=defaults.smf_profile,
+                     help="Profile clonal mixture weight in high or weak-clonal fits, all fits, "
+                          "or none (default: %(default)s). Evidence is not calibrated. "
+                          "Use --diagnostics-json for likelihoods and alternative estimates.")
     fit.add_argument("--device", choices=DEVICES, default=defaults.device,
                      help="Emission backend (default: %(default)s).")
     fit.add_argument("--max-clusters", type=int, default=defaults.max_clusters,
@@ -55,7 +59,7 @@ def main(argv=None):
         parser.error(f"--input-file must name an existing file: {args.input_file}")
     try:
         config = FitConfig(max_clusters=args.max_clusters, cpu_threads=args.cpu_threads,
-                           missing_counts=args.missing_counts, device=args.device)
+                           missing_counts=args.missing_counts, device=args.device, smf_profile=args.smf_profile)
     except ValueError as error:
         parser.error(str(error))
     from .workflow import InfeasiblePartition, SelectionUnresolved, run_workflow
@@ -63,7 +67,7 @@ def main(argv=None):
         result = run_workflow(args.input_dir or args.input_file, args.output_dir, config)
     except (SelectionUnresolved, InfeasiblePartition) as error:
         if args.diagnostics_json:
-            print(json.dumps(error.summary, allow_nan=False))
+            print(json.dumps(error.summary, allow_nan=False, default=dict))
         else:
             print(f"{error.summary['selection_status']}: {error}; sMF unavailable. "
                   "No results published.", file=sys.stderr)
@@ -78,10 +82,15 @@ def main(argv=None):
           f"{result.read_counts['imputed_pairs']} input pairs imputed.")
     summary, occupancy = result.summary, result.partition.diagnostics
     primary = summary["smf_primary"]
-    print(f"Selection: {summary['selection_status']}; primary sMF (posterior): "
+    print(f"Selection: {summary['selection_status']}; raw primary sMF (posterior): "
           f"{'NA' if primary is None else format(primary, '.8g')}; "
           f"hard: {summary['smf_hard']:.8g}; weight: {summary['smf_weight']:.8g}; "
           f"clonal floor active: {summary['floor_active']}; occupancy edits: {occupancy['forced_labels']}.")
+    profile = result.smf_profile
+    print(f"Evidence for subclonal mixture mass >95%: {profile['status']} ({profile['reason']}).")
+    if profile.get("d_selected") is not None:
+        print(f"Selected-order likelihood contrast D: {profile['d_selected']:.6g}; "
+              f"best null clonal weight: {profile['best_null']['q']:.6g}.")
     for row in result.search_diagnostics["orders"]:
         if row["selected"] and row["score_start"] in ("pilot", "pooled_pilot"):
             print(f"K={row['k']} selected from direct start {row['score_start']}.")

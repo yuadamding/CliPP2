@@ -20,6 +20,7 @@ from .io.tumor_txt import load_tumor_txt
 from .kernel.clonal_mixture import ClonalModel, MixtureFit, full_centers
 from .kernel.clonal_search import SelectionUnresolved, search
 from .kernel.distance_set import InfeasiblePartition, Partition
+from .kernel.smf_profile import ProfileChallenger, profile_smf
 
 
 def _smf_summary(posterior, weights, ordinary, labels, search_info):
@@ -59,6 +60,7 @@ class FitResult:
     assignment: BiologicalAssignment
     search_diagnostics: Mapping
     output_paths: dict[str, Path]
+    smf_profile: Mapping
 
     @property
     def score(self):
@@ -67,9 +69,9 @@ class FitResult:
     @property
     def summary(self):
         """Posterior sMF and its weight, MAP and occupied-label comparators."""
-        return _smf_summary(self.mixture.posterior, self.mixture.weights,
-                            self.mixture.log_joint.argmax(axis=1), self.assignment.labels,
-                            self.search_diagnostics)
+        return dict(_smf_summary(self.mixture.posterior, self.mixture.weights,
+                                 self.mixture.log_joint.argmax(axis=1), self.assignment.labels,
+                                 self.search_diagnostics), smf_high_status=self.smf_profile["status"])
 
     def diagnostics_json(self):
         """Serialize the fitted state without adding any files to the output directory."""
@@ -88,7 +90,7 @@ class FitResult:
         posterior = self.mixture.posterior
         return json.dumps(dict(
             version=__version__, package_sha256=_package_sha256(), config=asdict(self.config),
-            **_smf_summary(posterior, self.mixture.weights, ordinary, labels, self.search_diagnostics),
+            **self.summary, smf_profile=self.smf_profile,
             tumor_id=self.tumor_id, input_mutations=self.input_mutations, reads=self.read_counts,
             region_ids=self.assignment.region_ids, score=asdict(self.score), search=self.search_diagnostics,
             centers=full_centers(self.mixture.free_centers), weights=self.mixture.weights,
@@ -146,6 +148,18 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
             try:
                 selected = search(model, max_clusters=config.max_clusters,
                                   progress_callback=progress_callback)
+                try:
+                    profile = profile_smf(model, selected, config.smf_profile)
+                except ProfileChallenger as challenger:
+                    selected = search(model, max_clusters=config.max_clusters,
+                                      _challenger=challenger.point)
+                    try:
+                        profile = profile_smf(model, selected, config.smf_profile)
+                    except ProfileChallenger as again:
+                        raise SelectionUnresolved(
+                            "unresolved_dominated", str(again), search=selected.diagnostics,
+                            challenger=again.point) from again
+                    profile["selection_recovered"] = True
             except (SelectionUnresolved, InfeasiblePartition) as error:
                 if isinstance(error, InfeasiblePartition):
                     error.summary = dict(selection_status="unresolved_no_fit",
@@ -154,6 +168,8 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
                                      retained_mutations=model.n, config=asdict(config),
                                      version=__version__, package_sha256=_package_sha256(),
                                      smf_primary=None, smf_posterior=None, smf_weight=None,
+                                     smf_high_status="not_assessed",
+                                     smf_profile=dict(status="not_assessed", reason="unqualified_selection"),
                                      smf_hard=None, smf_map=None)
                 raise
             assignment = assign_biological(model, selected.best)
@@ -164,4 +180,4 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
                                                 support=support, purity=MappingProxyType(purity)))
         paths = write_results(data.tumor_id, assignment, output)
     return FitResult(data.tumor_id, config, len(data.mutation_ids), data.read_count_report,
-                     selected.best, selected.mixture, assignment, diagnostics, paths)
+                     selected.best, selected.mixture, assignment, diagnostics, paths, freeze_record(profile))

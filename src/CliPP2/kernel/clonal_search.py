@@ -415,7 +415,7 @@ def _better(fit, best):
 
 
 def search(model, *, max_clusters, progress_callback=None, max_iterations=2000,
-           gradient_tolerance=1e-5, _unbounded=False):
+           gradient_tolerance=1e-5, _unbounded=False, _challenger=None):
     """Compare all qualified orders. Neither the starts nor BIC guarantee a global optimum."""
     if isinstance(max_clusters, bool) or not isinstance(max_clusters, Integral) or max_clusters < 1:
         raise ValueError("Search requires a positive cluster capacity")
@@ -447,6 +447,13 @@ def search(model, *, max_clusters, progress_callback=None, max_iterations=2000,
                                    valid_fits=row["valid_fits"], unavailable_reason=row["unavailable_reason"],
                                    best_bic=None if best is None else best.score.bic))
 
+    if _challenger is not None:
+        # Re-enter ordinary recovery and CPU replay, never promote a diagnostic.
+        weights = np.asarray(_challenger["weights"])
+        free = np.asarray(_challenger["centers"])
+        row = orders[len(weights)-1]
+        _point(model, row, dict(start="profile"), free, weights, model.log_columns(free))
+        row["profile_challenger"] = True
 
     for row in sorted((r for r in orders if "best_feasible" in r),
                       key=lambda r: r["best_feasible"]["score"]):

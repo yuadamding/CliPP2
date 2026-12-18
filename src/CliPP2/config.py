@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Final
 
 DEVICES: Final = ("cpu", "cuda")
+SMF_MODES: Final = ("off", "high", "all")
 DEFAULT_DEVICE: Final = "cpu"
 DEFAULT_MAX_CLUSTERS: Final = 20
 DEFAULT_MISSING_COUNTS: Final = "zero_alt"
@@ -32,6 +33,7 @@ class FitConfig:
     cpu_threads: int | None = None
     missing_counts: str = DEFAULT_MISSING_COUNTS
     device: str = DEFAULT_DEVICE
+    smf_profile: str = "high"
 
     def __post_init__(self):
         _integer(self.max_clusters, "max_clusters")
@@ -41,5 +43,7 @@ class FitConfig:
                 raise ValueError("cpu_threads must fit a positive int32.")
         validate_missing_counts(self.missing_counts)
         validate_device(self.device)
+        if not isinstance(self.smf_profile, str) or self.smf_profile not in SMF_MODES:
+            raise ValueError("smf_profile must be off, high or all.")
 
 __all__ = ["FitConfig"]
