@@ -122,12 +122,29 @@ design = SMFDesign(purity_lower=.60, min_alt=5, independent_binomial=True)
 evidence = assess_smf(load_tumor_txt("tumor/"), design)
 ```
 
-Only measured CN 1/1 loci at depth ≤2,048 contribute evidence; all retained
+The ALT minimum applies to all retained measurements, regardless of CN.
+Only measured CN 1/1 loci at depth ≤2,048 with at least two possible ALT
+counts after selection and CP filtering contribute evidence. All retained
 mutations count in the denominator. With the default per-tumor error budget
 of 0.05, `high_supported` requires a one-sided lower bound strictly above
 95%. Allocate any purity-bound error within this budget via `nuisance_alpha`.
 `indeterminate` does not mean low. Without a justified design, omit it:
 `not_assessed` returns no bound. This API neither assigns labels nor writes files.
+
+For research only, `CliPP2.smf.assess_smf_research(data, design)` adds a
+jointly calibrated third depth curve. It preserves the default decision
+unless `allow_new_high=True` is explicitly chosen before analysis. Expansion
+can add false highs. Neither method accounts for unmodeled selection or read bias.
+
+An independent research option, `CliPP2.smf.assess_smf_near(data, design)`,
+tests for a narrow near-clonal population. It can raise an indeterminate bound
+only to the first count above 95%. Its additional error budget is 0.00001,
+including purity uncertainty. Prespecify one method; do not combine results.
+
+For measured diploid depths entirely within 50–150×, the separate research
+option `CliPP2.smf.assess_smf_shallow_limited(data, design)` can tighten an
+indeterminate lower bound on a 1% grid, capped at 95%. It preserves every
+default decision. It does not estimate individual mutation labels.
 
 ### Migration to 1.1.0 (diagnostic schema 20)
 

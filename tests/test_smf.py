@@ -56,6 +56,37 @@ def test_smf_purity_and_denominator():
     assert bound["status"] == "indeterminate"
 
 
+def test_singleton_support_is_not_evidence():
+    design = replace(DESIGN, min_alt=5)
+    # At 7x the CP gate and ALT minimum force five. At 8x both five and six
+    # are possible, even if the observed counts are all five.
+    _withheld(assess_smf(_data(np.full(800, 5), depth=7), design))
+    assert assess_smf(_data([5, 5], depth=8), design)["usable_n"] == 2
+    _withheld(assess_smf(_data([1], depth=2), replace(DESIGN, min_alt=0)))
+
+
+def test_singleton_support_keeps_denominator_not_rank():
+    design = replace(DESIGN, min_alt=5)
+    alt = np.r_[np.tile([9, 10, 11, 12], 190), np.full(40, 5)]
+    partial = _data(alt, depth=np.repeat([100, 7], [760, 40])[:, None])
+    result = assess_smf(partial, design)
+    neutral = _data(alt, major=np.repeat([1, 2], [760, 40])[:, None])
+    assert result == assess_smf(neutral, design)
+    assert (result["retained_n"], result["usable_n"]) == (800, 760)
+    assert result["status"] == "indeterminate"
+
+
+def test_min_alt_includes_retained_non_diploid_loci():
+    design = replace(DESIGN, min_alt=5)
+    alt = np.r_[np.tile([9, 10, 11, 12], 200), 1]
+    data = _data(alt, major=np.r_[np.ones(800), 2][:, None])
+    conflict = assess_smf(data, design)
+    _withheld(conflict)
+    assert "minimum" in conflict["reason"] and conflict["retained_n"] == 801
+    excluded = replace(data, input_excluded=(alt == 1)[:, None])
+    assert assess_smf(excluded, design)["status"] == "high_supported"
+
+
 def test_smf_unsupported_is_not_zero():
     data = _data([10, 20])
     _withheld(assess_smf(data))
@@ -187,20 +218,22 @@ def test_uncertified_adjustment_keeps_baseline():
         assert _invert(groups, 40, 40, DESIGN, bands=bands) == old
 
 
-def test_depth_crossing(monkeypatch):
+def _conditional_blocks(seed, blocks, last):
     from scipy.stats import binom
 
-    design = replace(DESIGN, min_alt=5)
-    rng = np.random.default_rng(20261218)
-
-    def sample(d, n):
+    rng = np.random.default_rng(seed)
+    shared, depth = [], []
+    for d, n, phi in blocks:
         a = np.arange(5, 3*d//4+1)
-        p = binom.pmf(a, d, .246)
-        return rng.choice(a, n, p=p/p.sum())
+        p = binom.pmf(a, d, .3*phi)
+        shared.extend(rng.choice(a, n, p=p/p.sum()))
+        depth.extend([d]*n)
+    return [_data([*shared, x], np.array([*depth, d])[:, None]) for x, d in last]
 
-    shared = np.r_[sample(100, 13300), sample(50, 699)]
-    pair = [_data(np.r_[shared, x], np.repeat([100, 50, d], [13300, 699, 1])[:, None])
-            for x, d in [(24, 100), (12, 50)]]
+
+def test_depth_crossing(monkeypatch):
+    design = replace(DESIGN, min_alt=5)
+    pair = _conditional_blocks(20261218, [(100, 13300, .82), (50, 699, .82)], [(24, 100), (12, 50)])
     revised = [assess_smf(data, design) for data in pair]
     assert all(r["status"] == "high_supported" for r in revised)
     lo, hi = [r["lower_count"] for r in revised]
@@ -219,3 +252,135 @@ def test_mixed_depth_retained_denominator():
     assert results[0]["status"] == "indeterminate"
     assert results[0]["lower_count"] <= results[0]["usable_n"] == 760
     assert results[0]["retained_n"] == 800
+
+
+def test_rare_depth_requires_explicit_expansion():
+    design = replace(DESIGN, min_alt=5)
+    cases = _conditional_blocks(20262205, [(40, 40, .71), (100, 759, .71)],
+                                [(8, 40), (8, 41), (9, 45), (20, 100)])
+    for case, expected in zip(cases, [(791, 791), (757, 788), (757, 787), (791, 791)]):
+        base = assess_smf(case, design)
+        limited = smf.assess_smf_research(case, design)
+        full = smf.assess_smf_research(case, design, allow_new_high=True)
+        assert base.keys() == limited.keys() == full.keys()
+        assert (base["lower_count"], full["lower_count"]) == expected
+        assert limited["lower_count"] == max(expected[0], min(760, expected[1]))
+        assert limited["status"] == base["status"]
+        assert full["status"] == "high_supported"
+    with pytest.raises(TypeError):
+        smf.assess_smf_research(cases[0], design, allow_new_high="false")
+
+
+def test_three_depth_bounds_without_a_decision_change():
+    design = replace(DESIGN, min_alt=5)
+    cases = _conditional_blocks(20261218, [(40, 691, .942410), (40, 7, 1.), (50, 1, .942410),
+                                           (100, 13167, .942410), (100, 133, 1.)],
+                                [(24, 100), (12, 50)])
+    for case, expected in zip(cases, [(9204, 9204), (7362, 9144)]):
+        base = assess_smf(case, design)
+        research = smf.assess_smf_research(case, design)
+        assert (base["lower_count"], research["lower_count"]) == expected
+        assert base["status"] == research["status"] == "indeterminate"
+
+
+def test_refined_bands_and_fallback(monkeypatch):
+    design = replace(DESIGN, min_alt=4, purity_lower=.57, nuisance_alpha=.01)
+    support = _support(45, .60, design.min_alt)
+    scores, b, _ = _tables(45, .60, design)
+    coarse = smf._bands(scores, support, b, .285)
+    saved = coarse.copy()
+    fine = smf._bands(scores, support, b, .285, coarse=coarse)
+    assert np.array_equal(coarse, saved)
+    assert fine.shape == (18, 14)
+    assert np.all(fine <= coarse[np.repeat(np.arange(4), [4, 4, 3, 7])])
+    data, = _conditional_blocks(20262205, [(40, 40, .71), (100, 759, .71)], [(8, 41)])
+    design = replace(DESIGN, min_alt=5)
+    bound = assess_smf(data, design)
+    assert bound["lower_count"] < smf.assess_smf_research(data, design)["lower_count"]
+
+    def fail(*args):
+        raise ArithmeticError
+
+    monkeypatch.setattr(smf, "_third_coefficient", fail)
+    assert smf.assess_smf_research(data, design, allow_new_high=True) == bound
+
+    original = smf._bands
+
+    def fail_fine(*args, **kw):
+        if "coarse" in kw:
+            raise ArithmeticError
+        return original(*args)
+
+    monkeypatch.setattr(smf, "_bands", fail_fine)
+    assert smf.assess_smf_research(data, design, allow_new_high=True) == bound
+
+
+def test_refined_bound_with_unsupported_and_singleton_sites():
+    design = replace(DESIGN, min_alt=5)
+    a = np.repeat([5, 9, 20, 6], [15, 200, 180, 5])
+    d = np.repeat([7, 40, 100], [15, 200, 185])
+    major = np.repeat([1, 2], [395, 5])
+    data = _data(a, d[:, None], major[:, None])
+    result = smf.assess_smf_research(data, design, allow_new_high=True)
+    assert (result["usable_n"], result["retained_n"]) == (380, 400)
+    assert assess_smf(data, design)["lower_count"] <= result["lower_count"] <= 380
+    assert result["status"] == "indeterminate"
+    _withheld(smf.assess_smf_research(data, replace(design, min_alt=6)))
+
+
+def test_shallow_scope():
+    design = replace(DESIGN, min_alt=5)
+    alt = np.r_[np.full(13999, 28), 5]
+    for d in (7, 49, 151, 2049):
+        data = _data(alt, depth=np.r_[np.full(13999, 100), d][:, None])
+        assert smf.assess_smf_shallow_limited(data, design) == assess_smf(data, design)
+    for data in (_data([12]*800), _data([12]*799+[1], major=np.r_[np.ones(799), 2][:, None]),
+                 _data([10]*800, major=np.repeat([1, 2], [760, 40])[:, None]), _data([[12, 15]])):
+        assert smf.assess_smf_shallow_limited(data, design) == assess_smf(data, design)
+    _withheld(smf.assess_smf_shallow_limited(_data([5]*20)))
+
+
+def test_shallow_count_only(monkeypatch):
+    from CliPP2 import _smf_shallow as sh
+
+    design = replace(DESIGN, min_alt=5)
+    data = _data(np.random.default_rng(2026).binomial(100, .285, 14000))
+    base = assess_smf(data, design)
+    actual = smf.assess_smf_shallow_limited(data, design)
+    assert base["status"] == "indeterminate"
+    assert base["lower_count"] < actual["lower_count"] <= 13300
+    assert actual["lower_count"] % 140 == 0
+    assert actual == dict(base, lower_count=actual["lower_count"], lower_fraction=actual["lower_count"]/14000)
+
+    def fail(*args):
+        raise ArithmeticError("No certificate")
+
+    monkeypatch.setattr(sh, "_plan", fail)
+    assert smf.assess_smf_shallow_limited(data, design) == base
+
+    def always(blocks, grid, *args):
+        return [([np.ones_like(a) for _, a, _ in blocks], [0]*len(grid))]*2
+
+    monkeypatch.setattr(sh, "_plan", always)
+    result = smf.assess_smf_shallow_limited(data, design)
+    assert result == dict(base, lower_count=13300, lower_fraction=.95)
+
+
+def test_shallow_fourier_bounds():
+    from fractions import Fraction as F
+    from scipy.stats import binom
+    from CliPP2 import _smf_shallow as sh
+
+    a = np.arange(5, 38)
+    y = np.maximum(0, 48-(a-14)**2)
+    r, period = F(101, 100), 256
+    b, c = sh._spectrum(50, a, y, F(3, 10), r, period)
+    p = np.linspace(.01, .99, 99)
+    mass = binom.pmf(a, 50, p[:, None])
+    phase = 2j*np.pi*np.arange(period//2+1)/period
+    z = np.exp((y[:, None]-48)*(np.log(float(r))+phase))
+    actual = abs((mass/mass.sum(axis=1, keepdims=True)) @ z)**2
+    assert np.all(actual <= b/sh._SCALE + 1e-13)
+    assert np.all(actual[p >= .3] <= c/sh._SCALE + 1e-13)
+    with pytest.raises(ArithmeticError):
+        sh._spectrum(50, a[::2], y[::2], F(3, 10), r, period)
