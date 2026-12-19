@@ -6,8 +6,8 @@ from operator import itemgetter
 from pathlib import Path
 
 from . import TumorTxtError, _identifier, _safe_tumor_id
-from .tumor_txt import (_CN_FIELDS, _READ_FIELDS, _check_alleles, _check_normal_cn, _check_single_state, _flag,
-                        _purity, _read_counts, _read_text_table)
+from .tumor_txt import (_CN_FIELDS, _READ_FIELDS, _check_alleles, _check_cn_aliases, _check_normal_cn,
+                        _check_single_state, _flag, _purity, _read_counts, _read_text_table)
 
 _FILES = ("snv.txt", "cna.txt", "purity.txt")
 _SNV_COLUMNS = ("chromosome_index", "position", "alt_count", "ref_count")
@@ -45,16 +45,24 @@ def _integer(value: str, *, name: str, minimum: int = 0) -> int:
     return int(value)
 
 
-def _read_region(path, alleles):
+def _read_region(path, alleles, tumor_id):
     tokens = (path / "purity.txt").read_text(encoding="utf-8").split()
     if len(tokens) != 1:
         raise TumorTxtError(f"{path}/purity.txt must contain exactly one number.")
     purity = _purity(tokens[0], path)
 
+    def check_metadata(row):
+        for key, expected in (("tumor_id", tumor_id), ("sample_id", path.name)):
+            if key in row and row[key] != expected:
+                raise TumorTxtError(f"{path}: conflicting {key}.")
+        if "purity" in row and _purity(row["purity"], path) != purity:
+            raise TumorTxtError(f"{path}: conflicting purity.")
+
     _, _, rows = _read_text_table(path / "snv.txt", columns=_SNV_COLUMNS, canonical=False,
                                   forbidden=_CN_FIELDS)
     observations = {}
     for row in rows:
+        check_metadata(row)
         locus = (_identifier(row["chromosome_index"], name=f"{path} chromosome_index"),
                  _integer(row["position"], name=f"{path} position", minimum=1))
         if locus in observations:
@@ -70,11 +78,13 @@ def _read_region(path, alleles):
         raise TumorTxtError(f"{path}: CNA states require both cn_state_id and cn_state_fraction.")
     intervals = {}
     for row in rows:
+        check_metadata(row)
         chrom = _identifier(row["chromosome_index"], name=f"{path} chromosome_index")
         start, end = (_integer(row[name], name=f"{path} {name}", minimum=1)
                       for name in ("start_position", "end_position"))
         major, minor, total = (_integer(row[name], name=f"{path} {name}") for name in ("major_cn", "minor_cn", "total_cn"))
         _check_normal_cn(row, path)
+        _check_cn_aliases(row, path, major, minor, canonical=False)
         if start > end or not 1 <= major < 2**63 or major < minor or total != major + minor:
             raise TumorTxtError(f"{path}: invalid CNA interval {chrom}:{start}-{end}; require "
                                 "start <= end, positive major_cn >= minor_cn and total_cn = major_cn + minor_cn.")
@@ -95,7 +105,7 @@ def _read_region(path, alleles):
 def read_region_directory(path: Path):
     """Join harmonized loci across regions; check REF and ALT where supplied."""
     alleles = {}
-    regions = {region.name: _read_region(region, alleles) for region in _regions(path)}
+    regions = {region.name: _read_region(region, alleles, path.name) for region in _regions(path)}
     loci = sorted({locus for _, observations, _ in regions.values() for locus in observations})
 
     def rows():

@@ -19,7 +19,7 @@ SCHEMA_COLUMNS = (
 _READ_FIELDS = {"count_observed", "input_excluded", "alt_count", "ref_count"}
 _CN_FIELDS = {"mapping_genuine", "_mapping_genuine", "normal_cn", "cn_state_id", "cn_state_fraction",
               "major_cn", "minor_cn", "total_cn", "allele_a_cn", "allele_b_cn"}
-_CONTROLS = _READ_FIELDS | _CN_FIELDS | {"tumor_id", "segment_cn_states"}
+_CONTROLS = _READ_FIELDS | _CN_FIELDS | {"tumor_id", "sample_id", "purity", "segment_cn_states"}
 
 
 def _canonical_id(metadata, path):
@@ -52,6 +52,8 @@ def _read_text_table(path, *, columns=SCHEMA_COLUMNS, canonical=True, allow_empt
                 key, _, value = line[2:].partition("=")
                 if not key or key != key.strip() or not value or any(c in line for c in "\t\r\n"):
                     raise TumorTxtError(f"{path}:{number}: metadata must use nonempty ##key=value fields without tabs.")
+                if key.lower() == "tumor_id" and key != "tumor_id":
+                    raise TumorTxtError(f"{path}:{number}: use ##tumor_id, not ##{key}.")
                 if key in metadata:
                     raise TumorTxtError(f"{path}:{number}: duplicate metadata key {key!r}.")
                 metadata[key] = value
@@ -115,6 +117,14 @@ def _check_normal_cn(row, context):
         raise TumorTxtError(f"{context} normal_cn is fixed at 2.")
 
 
+def _check_cn_aliases(row, context, major, minor, *, canonical):
+    other = (("major_cn", major), ("minor_cn", minor), ("total_cn", major+minor)) if canonical else (
+        ("allele_a_cn", major), ("allele_b_cn", minor))
+    for name, value in other:
+        if name in row and _nonnegative_integer(row[name], name=name) != value:
+            raise TumorTxtError(f"{context}: conflicting {name}.")
+
+
 def _check_single_state(row, context):
     _identifier(row["cn_state_id"], name=f"{context} cn_state_id")
     if _finite_float(row["cn_state_fraction"], name=f"{context} cn_state_fraction") != 1.:
@@ -174,6 +184,7 @@ def _normalize_row(row, alleles, *, row_number):
                           for key in ("allele_a_cn", "allele_b_cn"))
     if allele_a < 1 or allele_a >= 2**63 or allele_a < allele_b:
         raise TumorTxtError(f"{context} requires representable integer 1 <= allele_a_cn < 2**63 and allele_a_cn >= allele_b_cn.")
+    _check_cn_aliases(row, context, allele_a, allele_b, canonical=True)
     segment_id = _identifier(row["segment_id"], name=f"{context} segment_id")
     genuine = _flag(row, "mapping_genuine", "_mapping_genuine")
     return mutation_id, sample_id, purity, segment_id, (row["cn_state_id"], allele_a, allele_b), counts, genuine

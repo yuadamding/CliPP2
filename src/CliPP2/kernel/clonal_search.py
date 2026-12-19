@@ -317,10 +317,15 @@ def _bernstein_certificate(model):
         if len(active) != 1:
             return False
         region, = active
-    slope = model.scaling[0, region]
+    # Masked cells contribute the constant ratio 1 in the degree-zero group.
+    # Test slope equality only where the likelihood uses this region.
     depth = model.depth[:, region]
-    if (model.n < 2 or not 0. < slope < 1. or not np.all(model.scaling[:, region] == slope)
-            or depth.min() < 1 or depth.max() > 512):
+    slopes = model.scaling[model.observed[:, region], region]
+    if not slopes.size:
+        return False
+    slope = slopes[0]
+    if (model.n < 2 or not 0. < slope < 1. or not np.all(slopes == slope)
+            or depth.max() > 512):
         return False
     p, q = slope.as_integer_ratio()
     groups = defaultdict(Counter)

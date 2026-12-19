@@ -1,12 +1,13 @@
 """Order-selection contracts independent of published labels."""
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from scipy.stats import binom
 
 from CliPP2.io.data import TumorData, prepare_fit
-from CliPP2.kernel import clonal_mixture, clonal_search as order
+from CliPP2.kernel import clonal_mixture, clonal_search as order, scoring
 from CliPP2.kernel.clonal_mixture import ClonalModel, MixtureConvergenceError, weight_profile
 from CliPP2.kernel.distance_set import dts_path
 
@@ -317,3 +318,41 @@ def test_endpoint_gradient_against_binomial_identity(endpoint):
     assert state.log_likelihood == pytest.approx(np.log(masses).sum())
     gradient, _ = clonal_mixture.center_gradient(model, state)
     assert gradient[1, 0] == pytest.approx(weights[2] * (slope / masses).sum())
+
+
+@pytest.mark.parametrize("step", [1, -1])
+@pytest.mark.parametrize("position", [0, 13, 26])
+def test_neutral_region_masked_active_coordinate(step, position):
+    alt = np.insert(np.array([[26, 30]]*13 + [[35, 30]]*13), position, [0, 30], axis=0)
+    alt = alt[:, ::step]
+    data = _data(alt, depth=100*(alt > 0))
+    result = _select(data, 3)
+    assert (result.k, result.status) == (1, "k1_certified")
+    assert result.rows[0]["bic"] == pytest.approx(284.2184861997247, abs=1e-7, rel=0)
+    assert result.rows[1]["bic"] is None
+
+
+def test_cached_emissions_and_gradient_with_masks():
+    alt = np.array([[25, 0, 7], [20, 14, 9], [30, 14, 0]])
+    model = _model(alt, depth=100*(alt > 0))
+    centers = np.array([[.5, .7, .3], [.8, .2, .9], [0., 1., 0.]])
+    weights = np.array([.4, .2, .2, .2])
+    state = clonal_mixture._evaluate(model, centers, weights, optimize=False,
+                                     floor=1./model.n, observe=None)
+    np.testing.assert_array_equal(state.columns, order._cpu_columns(model, centers))
+    np.testing.assert_allclose(state.posterior.sum(axis=1), 1.)
+    # Independent interior score: sum posterior times the derivative of log mass.
+    c = centers[:2, None, :]
+    score = model.alt/c - model.ref*model.scaling/(1.-model.scaling*c)
+    expected = (state.posterior[:, 1:3].T[:, :, None]*score).sum(axis=1)
+    gradient, _ = clonal_mixture.center_gradient(model, state)
+    np.testing.assert_allclose(gradient[:2], expected, atol=1e-12, rtol=1e-12)
+    np.testing.assert_array_equal(gradient[2], 0.)
+
+
+def test_weight_transfer_from_nonstationary_start(monkeypatch):
+    # Force the transfer loop to do the optimization instead of SLSQP.
+    monkeypatch.setattr(scoring, "minimize", lambda _, w, **kw: SimpleNamespace(x=w))
+    logs = np.array([[0., -np.inf], [-np.inf, 0.], [-np.inf, 0.]])
+    weights = scoring.fit_mixture_weights(logs, [.5, .5])
+    np.testing.assert_allclose(weights, [1/3, 2/3], atol=1e-12, rtol=0)

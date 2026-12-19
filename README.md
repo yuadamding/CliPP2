@@ -63,6 +63,9 @@ at least minor CN; total CN is their sum. Normal CN is two. Read controls
 (`count_observed`, `input_excluded`) belong in `snv.txt`; CN controls
 (`normal_cn`, `mapping_genuine`, paired `cn_state_id` and `cn_state_fraction`)
 belong in `cna.txt`.
+Optional `tumor_id`, `sample_id` and `purity` in either table must match the
+tumor folder, region folder and `purity.txt`. For a direct single-region
+bundle both IDs are the input folder name.
 
 ### Alternative: `--input-file tumor.tsv[.gz]`
 
@@ -72,7 +75,9 @@ Supply one row per mutation–region pair with `mutation_id`, `sample_id`,
 Each region–segment must have one consistent state ID and CN pair. Optional
 `tumor_id` must be constant and agree with `##tumor_id`; otherwise the filename
 provides the default. In either format, supplied REF/ALT alleles must agree
-across regions. Use exact case for control columns.
+across regions. Use exact case for control columns. If both CN conventions
+are supplied, `allele_a_cn` must match `major_cn`, `allele_b_cn` must match
+`minor_cn`, and `total_cn` must equal their sum.
 
 ## Model
 

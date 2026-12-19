@@ -63,7 +63,9 @@ def fit_mixture_weights(log_columns, initial_weights):
         # is finite. Saturation preserves the entering direction, never marks
         # that finite support impossible, and cannot pass the stationarity gate.
         ratios = shifted - log_mass(w)[:, None]
-        return -np.exp(np.minimum(ratios, 345.)).mean(axis=0)
+        np.minimum(ratios, 345., out=ratios)
+        np.exp(ratios, out=ratios)
+        return -ratios.mean(axis=0)
 
     def gaps(score):
         peak = score.max()
@@ -143,7 +145,9 @@ def fit_mixture_weights(log_columns, initial_weights):
         weights[grow] += transfer
         weights[shrink] = amount - transfer
         weights /= weights.sum()
-    gap, active_gap = gaps(-gradient(weights))
+    else:
+        # Only exhaustion leaves a final transfer whose gaps are still unknown.
+        gap, active_gap = gaps(-gradient(weights))
     optimality_gap = n * gap
     if not np.isfinite([objective(weights), optimality_gap, active_gap]).all():
         raise WeightConvergenceError("Cluster-weight likelihood optimization produced invalid arithmetic")

@@ -213,6 +213,8 @@ def test_canonical_identity_and_state(tmp_path):
         write(other.replace("test", "different"))
     with pytest.raises(ValueError, match="tumor_id"):
         write(other, "##tumor_id=different\n")
+    with pytest.raises(ValueError, match="tumor_id"):
+        write(other, "##Tumor_ID=different\n")
     with pytest.raises(ValueError, match="safe"):
         write(other.replace("test", "../test"))
     with pytest.raises(ValueError, match="CN state"):
@@ -279,3 +281,43 @@ def test_empty_evidence(tmp_path):
     with pytest.raises(ValueError, match="Regions have no informative"):
         run_workflow(src, tmp_path / "out")
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("filename", ["snv.txt", "cna.txt"])
+@pytest.mark.parametrize("key,bad", [("tumor_id", "Other"), ("sample_id", "other"), ("purity", "0.3")])
+def test_bundle_metadata(tmp_path, filename, key, bad):
+    root = shutil.copytree(EXAMPLE, tmp_path / "T")
+    path = root / "region1" / filename
+    header, *rows = path.read_text().splitlines()
+
+    good = {"tumor_id": "T", "sample_id": "region1", "purity": "0.60"}[key]
+    lines = [header+"\t"+key, *(x+"\t"+good for x in rows)]
+    path.write_text("\n".join(lines)+"\n")
+    assert load_tumor_txt(root).tumor_id == "T"
+    lines[-1] = rows[-1]+"\t"+bad
+    path.write_text("\n".join(lines)+"\n")
+    with pytest.raises(ValueError, match=key):
+        load_tumor_txt(root)
+
+
+@pytest.mark.parametrize("field,good", [("major_cn", 1), ("minor_cn", 1), ("total_cn", 2)])
+def test_canonical_cn_aliases(tmp_path, field, good):
+    src = _fixture(tmp_path, [(30,), (20,)])
+    header, *rows = src.read_text().splitlines()
+    lines = [header+"\t"+field, *(f"{x}\t{good}" for x in rows)]
+    src.write_text("\n".join(lines)+"\n")
+    assert load_tumor_txt(src).mutation_ids == ("m000", "m001")
+    lines[-1] = rows[-1]+"\t4"
+    src.write_text("\n".join(lines)+"\n")
+    with pytest.raises(ValueError, match=field):
+        load_tumor_txt(src)
+
+
+@pytest.mark.parametrize("field", ["allele_a_cn", "allele_b_cn"])
+def test_bundle_cn_aliases(tmp_path, field):
+    bundle = shutil.copytree(EXAMPLE, tmp_path / "T")
+    path = bundle / "region1" / "cna.txt"
+    header, *rows = path.read_text().splitlines()
+    path.write_text("\n".join([header+"\t"+field, *(x+"\t4" for x in rows)])+"\n")
+    with pytest.raises(ValueError, match=field):
+        load_tumor_txt(bundle)

@@ -116,6 +116,18 @@ class ClonalModel:
         self.constants = readonly_array(
             gammaln(self.depth + 1.) - gammaln(self.alt + 1.) - gammaln(self.ref + 1.))
         self._slopes = tuple(np.unique(self.scaling[:, r], return_inverse=True) for r in range(self.r))
+
+        # Fixed counts and slopes. Preserve the original derivative's product order.
+        with np.errstate(divide="ignore"):
+            self._log_alt = np.log(self.scaling * self.alt)
+            self._log_ref = np.log(self.scaling * self.ref)
+
+        # Pack the region-specific slope tables once, just as in the CUDA adapter.
+        self._basis = np.concatenate([values for values, _ in self._slopes])
+        self._regions = np.repeat(np.arange(self.r), [len(v) for v, _ in self._slopes])
+        offsets = np.cumsum([0] + [len(v) for v, _ in self._slopes[:-1]])
+        self._index = np.column_stack([i + j for (_, i), j in zip(self._slopes, offsets)])
+
         if device == "cuda":
             from .cuda import CudaEmissions
 
@@ -160,13 +172,36 @@ class ClonalModel:
             return float(fallback)
         return _fixed_multiplicity_coordinate(alt, slopes, ref_mass)
 
+    def _terms(self, center, *, gradient=False):
+        # Evaluate the same SciPy logs once per distinct regional slope.
+        center = np.asarray(center)
+        if center.shape != (self.r,):
+            center = np.broadcast_to(center, (self.r,))
+        p = np.minimum(1., self._basis * center[self._regions])
+
+        def expand(logs, count):
+            values = logs[self._index]
+            finite = np.isfinite(logs).all()
+
+            def product(x):
+                if finite:
+                    return x * values
+                # At an endpoint a zero count still contributes zero.
+                return np.multiply(x, values, out=np.zeros_like(x), where=x != 0.)
+
+            return product(count), product(np.maximum(0., count - 1.)) if gradient else None
+
+        a, da = expand(xlogy(1., p), self.alt)
+        f, df = expand(xlog1py(1., -p), self.ref)
+        return a, f, da, df
+
     def regional_columns(self, center):
         if self._device == "cuda":
             if self._cuda_emissions is None:
                 raise RuntimeError("CUDA model is closed.")
             return self._cuda_emissions.regional_columns(center)
-        p = np.minimum(1., self.scaling * center)
-        return self.constants + xlogy(self.alt, p) + xlog1py(self.ref, -p)
+        a, f, _, _ = self._terms(center)
+        return self.constants + a + f
 
     def log_columns(self, centers):
         columns = [self.log_clonal]
@@ -238,29 +273,41 @@ def _evaluate(model, centers, weights, *, optimize=True, columns=None, floor, ob
     ll = float(rows.sum())
     if observe is not None:
         observe(centers, weights, columns, ll)
-    return _Evaluation(centers, columns, weights, ll, rows, np.exp(joint - rows[:, None]), optimize)
+    joint -= rows[:, None]
+    np.exp(joint, out=joint)
+    return _Evaluation(centers, columns, weights, ll, rows, joint, optimize)
 
 
 def center_gradient(model, state):
     """Signed raw binomial derivatives, including finite one-sided derivatives at 0/1."""
     grad = np.zeros_like(state.centers)
-    alt, ref, a = model.alt, model.ref, model.scaling
-    for k, center in enumerate(state.centers):
-        weight = state.weights[1+k]
-        if not weight:
-            continue
-        p = np.minimum(1., a*center)
-        regional = model.regional_columns(center)
+
+    def component(center, weight):
+        a, f, da, df = model._terms(center, gradient=True)
+        regional = (model.regional_columns(center) if model._device == "cuda"
+                    else model.constants + a + f)
+        # Match the original left and right prefix sums, vectorizing over rows.
         cavity = np.zeros_like(regional)
-        cavity[:, 1:] = np.cumsum(regional[:, :-1], axis=1)
-        cavity[:, :-1] += np.cumsum(regional[:, :0:-1], axis=1)[:, ::-1]
+        for j in range(1, model.r):
+            cavity[:, j] = cavity[:, j-1] + regional[:, j-1]
+        tail = 0.
+        for j in range(model.r-2, -1, -1):
+            tail = tail + regional[:, j+1]
+            cavity[:, j] += tail
         factor = model.constants + cavity + math.log(weight) - state.rows[:, None]
-        with np.errstate(divide="ignore"):
-            up = factor + np.log(a*alt) + xlogy(np.maximum(0., alt-1.), p) + xlog1py(ref, -p)
-            down = factor + np.log(a*ref) + xlogy(alt, p) + xlog1py(np.maximum(0., ref-1.), -p)
+        up = factor + model._log_alt + da + f
+        down = factor + model._log_ref + a + df
         # Saturation is only a safeguarded step/entering-direction signal; an
         # enormous derivative cannot qualify the optimizer as stationary.
-        grad[k] = np.sum(np.exp(np.minimum(up, 345.)) - np.exp(np.minimum(down, 345.)), axis=0)
+        for term in (up, down):
+            np.minimum(term, 345., out=term)
+            np.exp(term, out=term)
+        up -= down
+        return up.sum(axis=0)
+
+    for k, center in enumerate(state.centers):
+        if state.weights[k+1]:
+            grad[k] = component(center, state.weights[k+1])
     if not np.isfinite(grad).all():
         raise MixtureConvergenceError("Nonfinite free-center mixture derivative")
     projected = np.where(((state.centers == 0.) & (grad < 0.)) |
