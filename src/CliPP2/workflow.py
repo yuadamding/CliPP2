@@ -15,24 +15,34 @@ from threadpoolctl import threadpool_limits
 from . import __version__
 from .clonality import SCHEMA, ClonalityResult, decide
 from .config import FitConfig
+from .io.clonal_evidence import load_evidence
 from .io.clonal_reporting import BiologicalAssignment, assign_biological, write_results
 from .io.data import freeze_record
 from .io.tumor_txt import load_tumor_txt
+from .kernel.ccf_boundary import contiguous_map
+from .kernel.clonal_count import assess
 from .kernel.clonal_mixture import ClonalModel, MixtureFit, full_centers
 from .kernel.clonal_search import SelectionUnresolved, search
 from .kernel.distance_set import InfeasiblePartition, Partition
 from .kernel.smf_profile import ProfileChallenger, profile_smf
 
 
+_QUALIFIED = ("selected", "k1_compared", "k1_certified")
+
+
+def _posterior_smf(posterior):
+    return float(posterior[:, 1:].sum(axis=1).mean())
+
+
 def _smf_summary(posterior, weights, ordinary, labels, search_info):
     """Estimate joint retained-SNV sMF before converting probabilities to hard labels."""
     status = search_info["selection_status"]
-    p = float(posterior[:, 1:].sum(axis=1).mean())
+    p = _posterior_smf(posterior)
     w = float(weights[1:].sum())
     m = float(np.mean(ordinary != 0))
     h = float(np.mean(labels != 0))
     return dict(selection_status=status, floor_active=bool(search_info["floor_active"]),
-                smf_primary=p if status in ("selected", "k1_compared", "k1_certified") else None,
+                smf_primary=p if status in _QUALIFIED else None,
                 smf_posterior=p, smf_weight=w, smf_map=m, smf_hard=h,
                 hard_minus_map=h-m, map_minus_posterior=m-p, posterior_minus_weight=p-w,
                 expected_counts=posterior.sum(axis=0).tolist())
@@ -59,10 +69,12 @@ class FitResult:
     partition: Partition
     mixture: MixtureFit
     assignment: BiologicalAssignment
+    occupied_map: Partition
     search_diagnostics: Mapping
     output_paths: dict[str, Path]
     smf_profile: Mapping
     binary_clonality: ClonalityResult | None = None
+    clonal_count: Mapping | None = None
 
     @property
     def score(self):
@@ -77,6 +89,8 @@ class FitResult:
         result["smf_high_status"] = self.smf_profile["status"]
         if self.binary_clonality is not None:
             result.update(self.binary_clonality.summary())
+        if self.clonal_count is not None:
+            result["clonal_count"] = dict(self.clonal_count)
         return result
 
     def diagnostics_json(self):
@@ -106,10 +120,13 @@ class FitResult:
             tumor_id=self.tumor_id, input_mutations=self.input_mutations, reads=self.read_counts,
             region_ids=self.assignment.region_ids, score=asdict(self.score), search=self.search_diagnostics,
             centers=full_centers(self.mixture.free_centers), weights=self.mixture.weights,
-            hard_counts=self.partition.counts, occupancy=self.partition.diagnostics,
+            hard_counts=self.partition.counts, occupancy=self.occupied_map.diagnostics,
+            boundary=self.partition.diagnostics,
             assignments=dict(mutation_ids=self.assignment.mutation_ids, ordinary_map=ordinary,
                              p_clonal=posterior[:, 0], max_posterior=posterior[rows, ordinary],
-                             occupancy_changed=ordinary != labels,
+                             occupied_map=self.occupied_map.labels,
+                             occupancy_changed=ordinary != self.occupied_map.labels,
+                             boundary_changed=self.occupied_map.labels != labels,
                              published=labels, assigned_posterior=posterior[rows, labels],
                              log_loss=joint[rows, ordinary] - joint[rows, labels])),
             default=convert, allow_nan=False)
@@ -123,6 +140,23 @@ def _support(model, assignment, posterior):
     np.add.at(hard, assignment.labels, np.stack((measured, imputed), axis=-1))
     return freeze_record(dict(measured=hard[:, :, 0], imputed=hard[:, :, 1],
                               soft_measured=posterior.T @ measured, soft_imputed=posterior.T @ imputed))
+
+
+def _clonal_conflict(fit, partition):
+    """Identify where mixture weights or the ordered cut override evidence for C0."""
+    joint = fit.log_joint
+    likelihood = joint - np.log(fit.weights)
+    prefers_zero = (likelihood[:, :1] > likelihood[:, 1:]).all(axis=1)
+    ordinary = joint.argmax(axis=1)
+    ranges = partition.diagnostics["ranges"]
+    single = fit.free_centers.shape[1] == 1
+    return freeze_record(dict(
+        likelihood_prefers_clonal=int(prefers_zero.sum()),
+        lost_to_weights=int(np.count_nonzero(prefers_zero & (ordinary != 0))),
+        lost_in_publication=int(np.count_nonzero(prefers_zero & (partition.labels != 0))),
+        clonal_without_map_support=int(np.count_nonzero((partition.labels == 0) & (ordinary != 0))),
+        reference_outside_clonal_interval=0 not in ranges or any(
+            (hi >= 1. if single else lo == 0.) for j, (lo, hi) in ranges.items() if j)))
 
 
 def _disconnected_regions(model, assignment):
@@ -145,10 +179,13 @@ def _disconnected_regions(model, assignment):
     return disconnected
 
 
-def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=None):
-    """Publish occupied MAP labels and the centers of the BIC-selected mixture."""
+def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=None,
+                 clonal_evidence=None, gain_research=None):
+    """Publish contiguous posterior labels and the centers of the BIC-selected mixture."""
     if not isinstance(config, FitConfig):
         raise TypeError("config must be a FitConfig.")
+    if gain_research not in (None, "bound", "refit") or (gain_research and clonal_evidence is None):
+        raise ValueError("gain_research requires clonal_evidence and must be 'bound' or 'refit'")
     output = Path(outdir)
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Output already exists; choose a new directory: {output}")
@@ -157,6 +194,8 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
     limits = nullcontext() if config.cpu_threads is None else threadpool_limits(config.cpu_threads, user_api="blas")
     with limits:
         with ClonalModel(data, device=config.device) as model:
+            evidence = (None if clonal_evidence is None else
+                        load_evidence(clonal_evidence, data, model.mutation_ids, gain_research))
             try:
                 selected = search(model, max_clusters=config.max_clusters,
                                   progress_callback=progress_callback)
@@ -172,6 +211,11 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
                             "unresolved_dominated", str(again), search=selected.diagnostics,
                             challenger=again.point) from again
                     profile["selection_recovered"] = True
+                try:
+                    partition = contiguous_map(data, model, selected)
+                except InfeasiblePartition as exc:
+                    raise SelectionUnresolved("decode_failed", str(exc),
+                                              search=selected.diagnostics) from exc
             except (SelectionUnresolved, InfeasiblePartition) as error:
                 if isinstance(error, InfeasiblePartition):
                     error.summary = dict(selection_status="unresolved_no_fit",
@@ -188,16 +232,24 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
                 else:
                     error.summary.update(clonality_schema=SCHEMA, smf_estimate=None, smf_interval=None,
                                          estimate_reason="unqualified_selection", binary_clonality=None)
+                if evidence is not None:
+                    error.summary["clonal_count"] = dict(reason="unqualified_selection", proposed_value=None)
                 raise
+            count = None
+            if evidence is not None:
+                baseline = (_posterior_smf(selected.mixture.posterior)
+                            if selected.diagnostics["selection_status"] in _QUALIFIED else None)
+                count = freeze_record(assess(data, model.mutation_ids, baseline, evidence, gain_research))
             decisions = (None if config.clonality == "legacy"
                          else decide(data, model, selected, config.clonality))
-            assignment = assign_biological(model, selected.best)
+            assignment = assign_biological(model, partition)
             links = MappingProxyType(_disconnected_regions(model, assignment))
             support = _support(model, assignment, selected.mixture.posterior)
             purity = dict(zip(data.region_ids, data.purity[0]))
             diagnostics = MappingProxyType(dict(selected.diagnostics, disconnected_regions=links,
+                                                clonal_conflict=_clonal_conflict(selected.mixture, partition),
                                                 support=support, purity=MappingProxyType(purity)))
         paths = write_results(data.tumor_id, assignment, output)
     return FitResult(data.tumor_id, config, len(data.mutation_ids), data.read_count_report,
-                     selected.best, selected.mixture, assignment, diagnostics, paths, freeze_record(profile),
-                     decisions)
+                     partition, selected.mixture, assignment, selected.best, diagnostics, paths, freeze_record(profile),
+                     decisions, count)

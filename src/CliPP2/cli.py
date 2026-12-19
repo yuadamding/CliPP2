@@ -22,8 +22,11 @@ def build_parser():
                "Measured ALT=0 at positive depth fails CP for the whole mutation; missing reads "
                "and observed zero-depth pairs do not undergo this filter. "
                "Distance-to-set and direct starts compete by mixture BIC at fixed multiplicities. "
-               "Report the fitted centers and occupied MAP assignments, counting assigned mutations "
-               "for cluster sizes. Cluster 0 has CCF 1 in every region. Legacy primary sMF averages "
+               "Publish contiguous labels in decreasing uncapped CCF (one region) or increasing "
+               "distance from all ones (joint; squared distance scaled by total/informative regions). "
+               "Equal positions stay together. Maximize occupied intervals, then joint log posterior, "
+               "without restricting cuts to centers. Empty intervals retain their fitted centers. "
+               "Cluster 0 has CCF 1 in every region. Legacy primary sMF averages "
                "subclonal posterior probabilities, not hard labels. Unresolved selection "
                "exits with code 3 without writing result tables.")
     inputs = fit.add_mutually_exclusive_group(required=True)
@@ -45,11 +48,17 @@ def build_parser():
                           "selection), CN 1/1, known purity and common depth within each region, iid shared "
                           "binary labels and conditionally independent binomial reads with one free CCF vector. "
                           "Research only: KL prediction, projected posterior; primary sMF is null if unavailable or imprecise. "
-                          "Use --diagnostics-json for bounds and calls. Cluster TSVs stay occupied MAP.")
+                          "Use --diagnostics-json for bounds and calls. Cluster TSVs stay contiguous.")
     fit.add_argument("--smf-profile", choices=SMF_MODES, default=defaults.smf_profile,
                      help="Profile clonal mixture weight in high or weak-clonal fits, all fits, "
                           "or none (default: %(default)s). Evidence is not calibrated. "
                           "Use --diagnostics-json for likelihoods and alternative estimates.")
+    fit.add_argument("--clonal-evidence", type=Path,
+                     help="Single-region clipp2.clonal-count.v1 JSON. A deterministic retained-count "
+                          "certificate can bound posterior sMF >95%%; never rewrites the fit or TSVs.")
+    fit.add_argument("--gain-research", choices=("bound", "refit"),
+                     help="Explicit experimental mode for an independent gain manifest. Report a "
+                          "statistical bound and optionally a restricted point refit, not primary sMF.")
     fit.add_argument("--device", choices=DEVICES, default=defaults.device,
                      help="Emission backend (default: %(default)s).")
     fit.add_argument("--max-clusters", type=int, default=defaults.max_clusters,
@@ -76,6 +85,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.clonality_tsv and args.clonality == "legacy":
         parser.error("--clonality-tsv requires a raw clonality mode")
+    if args.gain_research and not args.clonal_evidence:
+        parser.error("--gain-research requires --clonal-evidence")
+    if args.clonal_evidence and (args.clonality_tsv or not args.clonal_evidence.is_file()):
+        parser.error("--clonal-evidence requires a JSON file and text or JSON diagnostics")
     if args.input_dir is not None and not args.input_dir.is_dir():
         parser.error(f"--input-dir must name an existing directory: {args.input_dir}")
     if args.input_file is not None and not args.input_file.is_file():
@@ -88,7 +101,8 @@ def main(argv=None):
         parser.error(str(error))
     from .workflow import InfeasiblePartition, SelectionUnresolved, run_workflow
     try:
-        result = run_workflow(args.input_dir or args.input_file, args.output_dir, config)
+        result = run_workflow(args.input_dir or args.input_file, args.output_dir, config,
+                              clonal_evidence=args.clonal_evidence, gain_research=args.gain_research)
     except (SelectionUnresolved, InfeasiblePartition) as error:
         if args.diagnostics_json:
             print(json.dumps(error.summary, allow_nan=False, default=dict))
@@ -106,7 +120,7 @@ def main(argv=None):
           f"{result.read_counts['empirical_cp_excluded_mutations']} excluded by empirical CP; "
           f"{result.score.k} clusters selected among qualified orders; BIC {result.score.bic:.6g}; "
           f"{result.read_counts['imputed_pairs']} input pairs imputed.")
-    summary, occupancy = result.summary, result.partition.diagnostics
+    summary, boundary = result.summary, result.partition.diagnostics
     primary = summary["smf_primary"]
     title = "raw primary sMF (posterior)"
     if binary := result.binary_clonality:
@@ -118,12 +132,21 @@ def main(argv=None):
     print(f"Selection: {summary['selection_status']}; {title}: "
           f"{'NA' if primary is None else format(primary, '.8g')}; "
           f"hard: {summary['smf_hard']:.8g}; weight: {summary['smf_weight']:.8g}; "
-          f"clonal floor active: {summary['floor_active']}; occupancy edits: {occupancy['forced_labels']}.")
+          f"clonal floor active: {summary['floor_active']}.")
+    print(f"Contiguous posterior labels ({boundary['coordinate']}): "
+          f"{boundary['changed_from_occupied']} changes from occupied MAP; "
+          f"empty fitted labels: {boundary['empty_labels'].tolist()}.")
     profile = result.smf_profile
     print(f"Evidence for subclonal mixture mass >95%: {profile['status']} ({profile['reason']}).")
     if profile.get("d_selected") is not None:
         print(f"Selected-order likelihood contrast D: {profile['d_selected']:.6g}; "
               f"best null clonal weight: {profile['best_null']['q']:.6g}.")
+    if count := result.clonal_count:
+        print(f"Clonal count ({count['mode']}): {count['reason']}; "
+              f"lower bound: {count['clonal_count_lower']}/{count['n_retained']}; "
+              f"proposed value (not a posterior): {count['proposed_value']}.")
+        if trial := count.get("refit"):
+            print(f"Experimental gain refit: {trial['reason']}; sMF: {trial['smf']}.")
     for row in result.search_diagnostics["orders"]:
         if row["selected"] and row["score_start"] in ("pilot", "pooled_pilot"):
             print(f"K={row['k']} selected from direct start {row['score_start']}.")
@@ -138,6 +161,14 @@ def main(argv=None):
     if result.search_diagnostics["weak_clonal"]:
         print("WARNING: C0 is at its weight floor, has at most one expected draw, "
               "or wins no ordinary MAP assignments.")
+    conflict = result.search_diagnostics["clonal_conflict"]
+    if conflict["reference_outside_clonal_interval"]:
+        print("WARNING: The ordered clonal interval excludes the all-ones reference. "
+              "The fixed center does not guarantee clonal membership.")
+    if conflict["lost_in_publication"]:
+        print(f"Of {conflict['likelihood_prefers_clonal']} SNVs favoring C0 by read likelihood, "
+              f"{conflict['lost_to_weights']} favor another label after weighting; "
+              f"{conflict['lost_in_publication']} are published outside C0.")
     if face := result.search_diagnostics["best_zero_clonal"]:
         print(f"Strongest discarded zero-clonal fit: K={face['k']}, log likelihood "
               f"{face['log_likelihood']:.9g}. Not eligible for selection.")
@@ -146,9 +177,8 @@ def main(argv=None):
     if imputed_only:
         print(f"WARNING: {imputed_only} cluster-region coordinates have only imputed reads "
               "among assigned mutations. These are not measured observations.")
-    if occupancy["forced_labels"]:
-        print(f"WARNING: Occupancy changed {occupancy['forced_labels']} MAP labels "
-              f"(forced clonal: {occupancy['forced_clonal']}; log posterior loss: {occupancy['excess_cost']:.6g}).")
+    if boundary["excess_cost"] > 0:
+        print(f"Contiguous assignment log posterior loss vs ordinary MAP: {boundary['excess_cost']:.6g}.")
     for label, components in result.search_diagnostics["disconnected_regions"].items():
         groups = " | ".join(", ".join(regions) for regions in components)
         print(f"WARNING: Cluster {label} has disconnected measured support ({groups}). "

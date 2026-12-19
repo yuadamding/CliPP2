@@ -179,7 +179,7 @@ def _prepare(tumor_id, parsed, *, missing_counts):
             raise TumorTxtError(f"CN pair is inconsistent within region/segment {segment!r}.")
         if purities.setdefault(region, purity) != purity:
             raise TumorTxtError(f"purity must be constant across sample {region!r}.")
-        rows[unit] = (*counts, *pair, genuine)
+        rows[unit] = (*counts, *pair, genuine, segment_id)
 
     mutations = tuple(sorted({mutation for mutation, _ in rows}))
     regions = tuple(sorted(purities))
@@ -190,11 +190,13 @@ def _prepare(tumor_id, parsed, *, missing_counts):
 
     dtype = [("alt_counts", float), ("total_counts", float), ("count_observed", bool),
              ("input_excluded", bool), ("major_cn", float), ("minor_cn", float), ("mapping_genuine", bool)]
-    cells = map(rows.pop, product(mutations, regions))
+    segment_ids = tuple(tuple(rows[m, r][-1] for r in regions) for m in mutations)
+    cells = (rows.pop(key)[:-1] for key in product(mutations, regions))
     grid = np.fromiter(cells, dtype=dtype, count=len(rows)).reshape(len(mutations), len(regions))
     del rows, cells, segments
     return TumorData(tumor_id, mutations, regions, purity=np.broadcast_to([purities[r] for r in regions], grid.shape),
-                     missing_counts=missing_counts, **{name: grid[name] for name in grid.dtype.names})
+                     missing_counts=missing_counts, segment_ids=segment_ids,
+                     **{name: grid[name] for name in grid.dtype.names})
 
 
 def load_tumor_txt(path: str | Path, *, missing_counts=DEFAULT_MISSING_COUNTS) -> TumorData:

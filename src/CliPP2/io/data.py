@@ -64,6 +64,7 @@ class TumorData:
     count_imputed: np.ndarray | None = None
     read_count_report: Mapping = field(default_factory=dict)
     missing_counts: InitVar[str] = DEFAULT_MISSING_COUNTS
+    segment_ids: tuple[tuple[str, ...], ...] | None = field(default=None, repr=False)
     fixed_multiplicity: np.ndarray = field(init=False, repr=False)
     empirical_cp_failed: np.ndarray = field(init=False, repr=False)
     empirical_cp_excluded: np.ndarray = field(init=False, repr=False)
@@ -79,6 +80,17 @@ class TumorData:
                 _identifier(value, name=name)
             object.__setattr__(self, name, ids)
         shape = len(self.mutation_ids), len(self.region_ids)
+        if self.segment_ids is not None:
+            if not isinstance(self.segment_ids, (list, tuple)) or any(
+                    not isinstance(row, (list, tuple)) for row in self.segment_ids):
+                raise ValueError("segment_ids must be a mutation-by-region grid")
+            segments = tuple(tuple(row) for row in self.segment_ids)
+            if (len(segments) != shape[0] or any(len(row) != shape[1] for row in segments)
+                    or any(not isinstance(s, str) for row in segments for s in row)):
+                raise ValueError("segment_ids must be aligned strings")
+            for segment in {s for row in segments for s in row}:
+                _identifier(segment, name="segment_id")
+            object.__setattr__(self, "segment_ids", segments)
         for name in ("alt_counts", "total_counts", "purity", "major_cn", "minor_cn"):
             values = np.asarray(getattr(self, name))
             if values.shape != shape or values.dtype.kind not in "iuf" or not np.isfinite(values).all():

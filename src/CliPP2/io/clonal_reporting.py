@@ -1,4 +1,4 @@
-"""Frozen occupied assignments and three-table publication."""
+"""Frozen contiguous assignments and three-table publication."""
 from contextlib import suppress
 import csv
 from dataclasses import dataclass, fields
@@ -46,13 +46,14 @@ def assign_biological(model, partition):
     k = len(counts)
     if (k < 1 or free.shape != (k - 1, model.r) or supported.shape != free.shape
             or not np.isfinite(free).all() or np.any((free < 0.) | (free > 1.))
-            or z.shape != (model.n,) or np.any(counts <= 0)
-            or not np.array_equal(np.bincount(z), counts)):
-        raise ValueError("Invalid occupied hard partition")
+            or z.shape != (model.n,) or np.any(counts < 0)
+            or not np.array_equal(np.bincount(z, minlength=k), counts)):
+        raise ValueError("Invalid hard partition")
     if not np.isfinite(model.log_clonal[z == 0]).all():
         raise ValueError("Clonal label has no finite clonal evidence")
 
-    centers = full_centers(np.where(supported, free, np.nan))
+    # An empty interval still represents a fitted component, not an absent fit.
+    centers = full_centers(np.where(supported | (counts[1:, None] == 0), free, np.nan))
     ccf = centers[z]
     ccf[model.excluded] = np.nan
     return BiologicalAssignment(model.mutation_ids, model.region_ids, np.arange(k), z,
