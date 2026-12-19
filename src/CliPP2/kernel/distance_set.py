@@ -1,7 +1,7 @@
 """Unweighted projection of uncapped CCFs. No mixture parameters enter this module."""
 from dataclasses import dataclass, field
 from fractions import Fraction
-from math import fsum
+from math import fsum, ulp
 from numbers import Integral
 
 import numpy as np
@@ -43,6 +43,16 @@ def _distance(y, mask, center):
     return np.square(np.where(mask, y-center, 0.)).sum(axis=1)
 
 
+def _closer(y, mask, candidate, incumbent):
+    """Exact sign of the squared-distance difference on stored binary64 values."""
+    difference = 0
+    for x, u, v, seen in zip(y, candidate, incumbent, mask):
+        if seen and u != v:
+            a, b = Fraction(u), Fraction(v)
+            difference += (a-b)*(a+b-2*Fraction(x))
+    return difference < 0
+
+
 def _project(y, mask, centers):
     # Canonical descending lexicographic order. Reference always wins ties.
     c = np.unique(centers, axis=0)[::-1]
@@ -59,10 +69,20 @@ def _project(y, mask, centers):
     else:
         z = np.zeros(len(y), dtype=np.intp)
         loss = _distance(y, mask, c[0])
+        # Screen subtraction, squaring and summation roundoff, including underflow.
+        factor = 4 * (y.shape[1]+3)
         for j, center in enumerate(c[1:], 1):
             cost = _distance(y, mask, center)
-            z[cost < loss] = j
-            np.minimum(loss, cost, out=loss)
+            better = cost < loss
+            error = factor * (np.finfo(float).eps*np.maximum(cost, loss) + ulp(0.))
+            close = np.flatnonzero(np.abs(cost-loss) <= error)
+            if close.size:
+                # Centers identical on the observed coordinates tie by construction.
+                close = close[np.any(mask[close] & (center != c[z[close]]), axis=1)]
+            for i in close:
+                better[i] = _closer(y[i], mask[i], center, c[z[i]])
+            z[better] = j
+            loss[better] = cost[better]
     try:
         sse = fsum(loss)  # Reordering rows for seeding must not perturb replay.
     except OverflowError as exc:
@@ -91,10 +111,11 @@ def project(y, mask, centers):
 def _means(y, part):
     # y is zero off-mask. Unsupported coordinates retain their working values.
     means = part.centers.copy()
-    for r, count in enumerate(part.support.T):
-        total = np.bincount(part.labels, y[:, r], minlength=len(count))
-        np.divide(total, count, out=means[:, r], where=count > 0)
-    means[0] = 1.
+    rows = y[np.argsort(part.labels, kind="stable")]
+    groups = np.split(rows, part.counts.cumsum()[:-1])
+    for j, group in enumerate(groups[1:], 1):
+        for r in np.flatnonzero(part.support[j]):
+            means[j, r] = fsum(group[:, r]) / part.support[j, r]
     return np.minimum(means, 1.)
 
 
@@ -169,11 +190,18 @@ def _scalar_centers(y, capacity):
         yield np.array(c)[:, None]
 
 
-def _seed(y, mask, candidates, k, rng):
+def _seed(y, mask, candidates, k, rng, *, reducible=False):
     """Farthest first or D² sampling, retrying duplicate clipped candidates."""
+    def distance(center):
+        if not reducible:
+            return _distance(y, mask, center)
+        # Raw loss minus irreducible overshoot, avoiding subtraction of large squares.
+        gain = (candidates-center)**2 + 2*np.maximum(y-1., 0.)*(1.-center)
+        return np.where(mask, gain, 0.).sum(axis=1)
+
     seeds = [np.ones(y.shape[1])]
     seen = {tuple(seeds[0])}
-    cost = _distance(y, mask, seeds[0])
+    cost = distance(seeds[0])
     for _ in range(1, k):
         total = cost.sum()
         if not np.isfinite(total):
@@ -188,7 +216,7 @@ def _seed(y, mask, candidates, k, rng):
                 break
         seeds.append(candidates[i])
         seen.add(tuple(candidates[i]))
-        np.minimum(cost, _distance(y, mask, candidates[i]), out=cost)
+        np.minimum(cost, distance(candidates[i]), out=cost)
     return np.stack(seeds)
 
 
@@ -243,9 +271,10 @@ def dts_path(y, mask, capacity):
         y, mask = y[order], mask[order]
         pooled = y.sum(axis=0) / np.maximum(1, mask.sum(axis=0))
         candidates = np.minimum(np.where(mask, y, pooled), 1.)
+        starts_joint = _STARTS + int((y > 1.).any())
     previous = None
     for k in range(1, int(capacity)+1):
-        starts = 1 if scalar or k == 1 else _STARTS
+        starts = 1 if scalar or k == 1 else starts_joint
         info = path.diagnostics[k] = dict(solver="anchored_monge" if scalar else "masked_lloyd",
                                           starts=starts, failed_starts={}, reused=False)
         rng = np.random.default_rng(_SEED)
@@ -257,7 +286,8 @@ def dts_path(y, mask, capacity):
                 elif k == 1:
                     part = _project(y, mask, np.ones((1, y.shape[1])))
                 else:
-                    seeds = _seed(y, mask, candidates, k, rng if j else None)
+                    seeds = _seed(y, mask, candidates, k, rng if 0 < j < _STARTS else None,
+                                  reducible=j == _STARTS)
                     part = _lloyd(y, mask, seeds)
             except ProjectionError as error:
                 info["failed_starts"][j] = str(error)

@@ -11,12 +11,12 @@ from CliPP2.kernel.clonal_mixture import ClonalModel, MixtureConvergenceError, w
 from CliPP2.kernel.distance_set import dts_path
 
 
-def _model(alt, endpoint=False):
+def _model(alt, endpoint=False, *, depth=100):
     counts = np.asarray(alt).reshape(len(alt), -1)
     ids = tuple(f"m{i:03}" for i in range(len(alt)))
     regions = tuple(f"r{i}" for i in range(counts.shape[1]))
     ones = np.ones(counts.shape)
-    data = TumorData("test", ids, regions, counts, 100*ones, ones if endpoint else .6*ones,
+    data = TumorData("test", ids, regions, counts, depth*ones, ones if endpoint else .6*ones,
                      ones, 0*ones if endpoint else ones)
     return ClonalModel(data, device="cpu")
 
@@ -84,6 +84,38 @@ def test_one_component_status(alt, cap, status):
     assert (result.k, result.status) == (1, status)
 
 
+def test_exact_scalar_certificate():
+    model = _model([26]*7 + [35]*7)
+    assert order._saturated_bound(model) > np.log(model.n)
+    result = _select(model)
+    assert (result.k, result.status) == (1, "k1_certified")
+    assert not result.rows[1]["qualified"]
+    assert result.rows[0]["bic"] == pytest.approx(81.966995231, abs=1e-7)
+    assert not order._bernstein_certificate(_model([10, 20]))
+    assert not order._bernstein_certificate(_model([[35, 35]]*2))
+    assert not order._bernstein_certificate(_model([35, 35], depth=np.array([[100], [101]])))
+    assert not order._bernstein_certificate(_model([200, 200], depth=513))
+    assert not order._bernstein_certificate(_model([100, 100], endpoint=True))
+
+
+def test_certificate_requires_identical_slopes():
+    # With both slopes 1/2 the first Bernstein inequality holds at equality.
+    for minor, expected in (([1, 1], True), ([1, 2], False)):
+        ones = np.ones((2, 1))
+        data = TumorData("test", ("a", "b"), ("r",), 2*ones, 4*ones, ones,
+                         np.array(minor)[:, None], ones)
+        assert order._bernstein_certificate(ClonalModel(data)) is expected
+
+
+def test_weighted_likelihood_start():
+    # With just the unweighted pilots and geometric start, K4 wins at BIC 82.282916.
+    alt = [[12, 114], [49, 131], [3, 61], [41, 124], [82, 13]]
+    depth = np.array([[60, 600], [300, 600], [60, 300], [150, 600], [600, 60]])
+    result = _select(_model(alt, depth=depth), 5)
+    assert result.k == 3
+    assert result.rows[2]["bic"] == pytest.approx(79.097585721, abs=1e-6)
+
+
 @pytest.mark.parametrize("last,status", [(20, "unresolved_k1"), (10, "unresolved_dominated")])
 def test_missing_k2_qualification(monkeypatch, last, status):
     original = order.fit_order
@@ -94,10 +126,12 @@ def test_missing_k2_qualification(monkeypatch, last, status):
         return original(model, free, weights, **kwargs)
 
     monkeypatch.setattr(order, "fit_order", fail_k2)
+    events = []
     with pytest.raises(order.SelectionUnresolved) as exc:
-        _select(_model([30]*8 + [last]))
+        order.select_order(_model([30]*8 + [last]), 2, lambda k: None, events.append)
     assert exc.value.summary["selection_status"] == status
     assert exc.value.summary["orders"][1]["reason"] == "Unavailable fit"
+    assert events[-1]["selection_status"] == status and events[-1]["selected_k"] is None
 
 
 def test_reduced_witness_retains_tiny_mass_and_rechecks_distinctness():
@@ -143,6 +177,14 @@ def test_late_reduced_witness_reopens_earlier_order(monkeypatch):
     table = order._search(model, 3, lambda k: None)
     assert order._winner(table) is table[1].best
     assert table[1].best.free_centers[0, 0] < .5  # reoptimized, not promoted as-is
+    events = []
+    result = order.select_order(model, 3, lambda k: None, events.append)
+    assert len(events) == 4 and all(e["provisional"] for e in events[:-1])
+    assert events[1]["bic"] is None and events[-1]["bic_curve"][1]["bic"] is not None
+    assert events[-1] == dict(operation="bic_final", provisional=False, selection_status="selected",
+                              selected_k=2, bic_curve=result.rows)
+    events[-1]["bic_curve"][1].clear()
+    assert result.rows[1]["qualified"]
 
 
 def test_imputed_endpoint_start():

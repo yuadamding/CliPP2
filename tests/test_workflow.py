@@ -49,6 +49,19 @@ def test_controls(tmp_path, rows, cap, sizes, loss, status):
     assert result.summary["fraction_outside_reference"] == sum(sizes[1:]) / len(rows)
 
 
+def test_reducible_overshoot_start(tmp_path):
+    pairs = [(108, 87)]*80 + [(72, 90)]*20
+    src = _write(tmp_path / "joint100.tsv", (
+        (f"m{i:03}", f"r{j}", a, 300-a, 1, .6, "s", 1, 1, 1, 1, 0)
+        for i, row in enumerate(pairs) for j, a in enumerate(row)))
+    result = run_workflow(src, tmp_path / "out", FitConfig(2))
+    assert result.order.k == 2
+    assert result.order.rows[1]["bic"] == pytest.approx(1711.340487717, abs=1e-7)
+    assert result.partition.labels.tolist() == [0]*80 + [1]*20
+    np.testing.assert_allclose(result.partition.centers, [[1., 1.], [.8, 1.]])
+    assert result.partition.sse == pytest.approx(3.28888888888889)
+
+
 def test_example_formats(tmp_path):
     data = load_tumor_txt(EXAMPLE)
     plain = _write(tmp_path / "tumor.tsv", (

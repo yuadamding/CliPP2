@@ -110,6 +110,11 @@ can underestimate a genuinely high subclonal fraction.
 
 ### Migration to 1.1.0 (diagnostic schema 20)
 
+Version numbering reset from 2.0.0 to 1.1.0. Install this checkout explicitly
+with `python -m pip install .`, preferably in a fresh environment.
+Python progress callbacks emit provisional `bic_order` scores, then a
+`bic_final` event with the post-recovery BIC curve and selection status.
+
 | Earlier interface | Now |
 | --- | --- |
 | Posterior/MAP sMF, profiles and selective calls | Geometric counts and fraction only; do not pool endpoints |

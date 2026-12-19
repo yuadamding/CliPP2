@@ -1,6 +1,7 @@
 """Private, fixed-dose likelihood search. Only the selected capacity crosses into DTS."""
 from dataclasses import dataclass
 from functools import partial
+from math import comb
 
 import numpy as np
 from scipy.optimize import minimize_scalar
@@ -43,15 +44,15 @@ class _Row:
                     qualified=bool(score), reason=None if score else self.reason)
 
 
-def _pilot_centers(model, k):
-    """Farthest first from the clonal center, over observed coordinates."""
+def _pilot_centers(model, k, scale=1.):
+    """Farthest first from the reference; scale affects only this likelihood start."""
     free = np.empty((k - 1, model.r))
     nearest = np.full(model.n, np.inf)
     order = model.seed_order
     center = np.ones(model.r)
     for j in range(k - 1):
         delta = np.where(model.observed, model.pilots - center, 0.)
-        np.minimum(nearest, np.sum(delta**2, axis=1), out=nearest)
+        np.minimum(nearest, np.sum(scale * delta**2, axis=1), out=nearest)
         i = order[nearest[order].argmax()]
         free[j] = center = np.where(model.observed[i], model.pilots[i], model.pooled_pilots)
         nearest[i] = -np.inf
@@ -268,6 +269,23 @@ def _saturated_bound(model):
     return max(0., gain) if np.isfinite(gain) else None
 
 
+def _bernstein_certificate(model):
+    """Prove no mixture improves K=1 for a subset of homogeneous scalar designs."""
+    depth, slope = int(model.depth[0, 0]), model.scaling[0, 0]
+    if (model.r != 1 or model.n < 2 or not 1 <= depth <= 512 or not 0. < slope < 1.
+            or not np.all(model.depth == depth) or not np.all(model.scaling == slope)):
+        return False
+    # log(x) <= x-1: it suffices that every Bernstein coefficient of the
+    # summed likelihood ratio is <= N. Clear denominators using Python ints.
+    p, q = slope.as_integer_ratio()
+    counts = np.bincount(model.ref[:, 0].astype(int)).tolist()
+    for h in range(1, len(counts)):
+        total = sum(counts[f] * comb(f, h) for f in range(h, len(counts)) if counts[f])
+        if q**h * total > model.n * comb(depth, h) * (q-p)**h:
+            return False
+    return True
+
+
 def _winner(table):
     return min((r.best for r in table if r.best), key=lambda fit: (fit.score.bic, fit.score.k), default=None)
 
@@ -279,6 +297,7 @@ def _search(model, cap, free_seed, progress_callback=None):
             row.reason = "No mutation has finite clonal evidence"
         return table
     farthest = _pilot_centers(model, cap)
+    weighted = _pilot_centers(model, cap, model.depth * model.scaling)
     previous = None
     pilots = _PilotGeometry(model)
     for row, current in zip(table, pilots.seed_families(cap), strict=True):
@@ -287,7 +306,8 @@ def _search(model, cap, free_seed, progress_callback=None):
             _attempt(model, table, np.empty((0, model.r)), np.ones(1))
         else:
             nearest = np.argmin(np.sum((current-1.)**2, axis=1))
-            starts = [farthest[:k-1], previous, np.delete(current, nearest, axis=0), free_seed(k)]
+            starts = [farthest[:k-1], previous, np.delete(current, nearest, axis=0),
+                      free_seed(k), weighted[:k-1]]
             if k == 2:
                 starts.append(model.pooled_pilots[None])
                 for c in _GRID:
@@ -308,7 +328,7 @@ def _search(model, cap, free_seed, progress_callback=None):
                         _attempt(model, table, seed, weights)
         previous = current
         if progress_callback is not None:
-            progress_callback(dict(operation="bic_order", **row.summary()))
+            progress_callback(dict(operation="bic_order", provisional=True, **row.summary()))
 
     # A retry at K can expose new witnesses only at j <= K. Descending order
     # ensures even those in earlier, already visited rows receive their retry.
@@ -330,7 +350,13 @@ def select_order(model, cap, free_seed, progress_callback=None):
     table = _search(model, cap, free_seed, progress_callback)
     rows = tuple(r.summary() for r in table)
 
+    def final(status, selected_k):
+        if progress_callback is not None:
+            progress_callback(dict(operation="bic_final", provisional=False, selection_status=status,
+                                   selected_k=selected_k, bic_curve=tuple(row.copy() for row in rows)))
+
     def fail(status, reason):
+        final(status, None)
         raise SelectionUnresolved(status, reason, orders=rows)
 
     def replay(candidate):
@@ -362,10 +388,11 @@ def select_order(model, cap, free_seed, progress_callback=None):
         status = "selected"
     elif cap == 1:
         status = "restricted_k1"
-    elif certified:
+    elif certified or (table[1].best is None and _bernstein_certificate(model)):
         status = "k1_certified"
     elif table[1].best is not None:
         status = "k1_compared"
     else:
         fail("unresolved_k1", "No qualified K=2 competitor or K=1 certificate")
+    final(status, k)
     return Order(k, status, freeze_record(rows))

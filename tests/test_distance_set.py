@@ -73,6 +73,22 @@ def test_masked_support_and_ties():
     assert path.diagnostics[3]["reused"]
 
 
+def test_masked_joint_exact_tie_and_one_ulp():
+    # The residuals are permutations of (d, d, 2d), but their squared sums round differently.
+    y = np.array([[29, 29, 28, np.nan]]*3)/30
+    y[1, 0] = np.nextafter(y[1, 0], 0.)
+    y[2, 0] = np.nextafter(y[2, 0], 1.)
+    c = np.array([[28, 27, 27, 0], [30]*4])/30
+    assert dts.project(y, np.isfinite(y), c).labels.tolist() == [0, 1, 0]
+
+
+def test_large_zero_loss_group():
+    y = np.full((400_000, 1), .64)
+    part = dts.scalar_path(y[:, 0], 2).partition(2)
+    assert part.sse == 0.
+    dts.validate_projection(y, np.ones_like(y, bool), part)
+
+
 def test_joint_unclipped_and_permuted():
     y = np.array([[1.5, .4], [.4, .4]])
     part = dts.joint_fit(y, np.ones_like(y, bool), 2)
