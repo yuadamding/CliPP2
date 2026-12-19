@@ -108,6 +108,27 @@ no multiplicity call; a valid measured call can survive an input exclusion.
 mutations outside C0. In one region all raw CCFs ≥1 go to C0, so the fraction
 can underestimate a genuinely high subclonal fraction.
 
+### Optional single-region sMF bound
+
+Use measured counts separately from clustering. Example **only** if purity is
+independently known to be at least 0.60, the caller selects exactly ALT ≥5
+before CliPP2 filtering, and independent binomial sampling is justified:
+
+```python
+from CliPP2 import load_tumor_txt
+from CliPP2.smf import SMFDesign, assess_smf
+
+design = SMFDesign(purity_lower=.60, min_alt=5, independent_binomial=True)
+evidence = assess_smf(load_tumor_txt("tumor/"), design)
+```
+
+Only measured CN 1/1 loci at depth ≤2,048 contribute evidence; all retained
+mutations count in the denominator. With the default per-tumor error budget
+of 0.05, `high_supported` requires a one-sided lower bound strictly above
+95%. Allocate any purity-bound error within this budget via `nuisance_alpha`.
+`indeterminate` does not mean low. Without a justified design, omit it:
+`not_assessed` returns no bound. This API neither assigns labels nor writes files.
+
 ### Migration to 1.1.0 (diagnostic schema 20)
 
 Version numbering reset from 2.0.0 to 1.1.0. Install this checkout explicitly
