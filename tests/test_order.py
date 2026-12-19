@@ -84,21 +84,29 @@ def test_one_component_status(alt, cap, status):
     assert (result.k, result.status) == (1, status)
 
 
-def test_exact_scalar_certificate():
-    model = _model([26]*7 + [35]*7)
+@pytest.mark.parametrize("depth,bic", [
+    ([100]*14, 81.966995231),
+    ([101] + [100]*13, 82.085080),
+    (list(range(97, 104))*2, 82.213223),
+])
+def test_exact_scalar_certificate(depth, bic):
+    model = _model([26]*7 + [35]*7, depth=np.array(depth)[:, None])
     assert order._saturated_bound(model) > np.log(model.n)
     result = _select(model)
     assert (result.k, result.status) == (1, "k1_certified")
     assert not result.rows[1]["qualified"]
-    assert result.rows[0]["bic"] == pytest.approx(81.966995231, abs=1e-7)
-    assert not order._bernstein_certificate(_model([10, 20]))
-    assert not order._bernstein_certificate(_model([[35, 35]]*2))
-    assert not order._bernstein_certificate(_model([35, 35], depth=np.array([[100], [101]])))
-    assert not order._bernstein_certificate(_model([200, 200], depth=513))
-    assert not order._bernstein_certificate(_model([100, 100], endpoint=True))
+    assert result.rows[0]["bic"] == pytest.approx(bic, abs=1e-6, rel=0)
 
 
 def test_certificate_requires_identical_slopes():
+    assert not order._bernstein_certificate(_model([10, 20]))
+    assert not order._bernstein_certificate(_model([[35, 35]]*2))
+    depth = np.array([[100], [101]])
+    assert order._bernstein_certificate(_model([35, 35], depth=depth))
+    assert not order._bernstein_certificate(_model([30, 30], depth=depth))  # H1 > N after elevation
+    assert not order._bernstein_certificate(_model([10, 51], depth=depth))  # H1 < N but H2 > N
+    assert not order._bernstein_certificate(_model([200, 200], depth=np.array([[500], [513]])))
+    assert not order._bernstein_certificate(_model([100, 100], endpoint=True))
     # With both slopes 1/2 the first Bernstein inequality holds at equality.
     for minor, expected in (([1, 1], True), ([1, 2], False)):
         ones = np.ones((2, 1))
@@ -114,6 +122,27 @@ def test_weighted_likelihood_start():
     result = _select(_model(alt, depth=depth), 5)
     assert result.k == 3
     assert result.rows[2]["bic"] == pytest.approx(79.097585721, abs=1e-6)
+
+
+def test_deviance_start_unequal_depths():
+    # At cap 3, without the qualified K2 + worst-row seed, K2 wins at 82.231221.
+    alt = [[7, 12], [56, 2], [154, 98], [76, 49], [102, 8]]
+    depth = np.array([[40, 150], [300, 80], [600, 300], [300, 150], [600, 40]])
+    result = _select(_model(alt, depth=depth), 3)
+    assert result.k == 3
+    assert result.rows[2]["bic"] == pytest.approx(80.239224291, abs=1e-6)
+
+
+def test_deviance_start_imputed_reads():
+    # Three imputed zeros are evidence. The earlier K4 score was 218.772246.
+    a = np.array([[21, 7], [15, 0], [20, 30], [9, 6], [40, 22], [30, 34], [31, 0],
+                  [27, 29], [24, 24], [7, 25], [21, 23], [7, 0], [23, 9]])
+    ones = np.ones_like(a)
+    data = TumorData("test", tuple(f"m{i:03}" for i in range(len(a))), ("r0", "r1"),
+                     a, 100*(a > 0), .6*ones, ones, ones, count_observed=a > 0)
+    result = _select(ClonalModel(data), 4)
+    assert result.k == 4
+    assert result.rows[3]["bic"] == pytest.approx(213.172113363, abs=1e-6)
 
 
 @pytest.mark.parametrize("last,status", [(20, "unresolved_k1"), (10, "unresolved_dominated")])

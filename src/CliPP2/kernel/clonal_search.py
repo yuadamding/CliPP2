@@ -1,4 +1,5 @@
 """Private, fixed-dose likelihood search. Only the selected capacity crosses into DTS."""
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import partial
 from math import comb
@@ -259,31 +260,51 @@ def _attempt(model, table, centers, weights, *, retry=False):
         row.reason = str(exc)
 
 
+def _saturated_rows(model):
+    """Maximum binomial log mass with a separate bounded CCF for every cell."""
+    p = np.where(model.observed, model.scaling*np.nan_to_num(model.pilots), 0.)
+    return (model.constants + xlogy(model.alt, p) + xlog1py(model.ref, -p)).sum(axis=1)
+
+
+def _deviance_seed(model, fit, saturated):
+    """Extend the previous qualified mixture at its least explained mutation."""
+    joint = model.log_columns(fit.free_centers) + np.log(fit.weights)
+    deficit = saturated - logsumexp(joint, axis=1)
+    i = model.seed_order[deficit[model.seed_order].argmax()]
+    extra = np.where(model.observed[i], model.pilots[i], model.pooled_pilots)
+    return np.vstack((fit.free_centers, extra))
+
+
 def _saturated_bound(model):
     """At most this much log likelihood can be gained over the all-clonal fit."""
     if not np.isfinite(model.log_clonal).all():
         return None
-    p = np.where(model.observed, model.scaling*np.nan_to_num(model.pilots), 0.)
-    saturated = model.constants + xlogy(model.alt, p) + xlog1py(model.ref, -p)
-    gain = float((saturated.sum(axis=1) - model.log_clonal).sum())
+    gain = float((_saturated_rows(model) - model.log_clonal).sum())
     return max(0., gain) if np.isfinite(gain) else None
 
 
 def _bernstein_certificate(model):
-    """Prove no mixture improves K=1 for a subset of homogeneous scalar designs."""
-    depth, slope = int(model.depth[0, 0]), model.scaling[0, 0]
-    if (model.r != 1 or model.n < 2 or not 1 <= depth <= 512 or not 0. < slope < 1.
-            or not np.all(model.depth == depth) or not np.all(model.scaling == slope)):
+    """Prove no mixture improves K=1 for scalar designs with a common slope."""
+    slope = model.scaling[0, 0]
+    if (model.r != 1 or model.n < 2 or not 0. < slope < 1. or not np.all(model.scaling == slope)
+            or model.depth.min() < 1 or model.depth.max() > 512):
         return False
-    # log(x) <= x-1: it suffices that every Bernstein coefficient of the
-    # summed likelihood ratio is <= N. Clear denominators using Python ints.
     p, q = slope.as_integer_ratio()
-    counts = np.bincount(model.ref[:, 0].astype(int)).tolist()
-    for h in range(1, len(counts)):
-        total = sum(counts[f] * comb(f, h) for f in range(h, len(counts)) if counts[f])
-        if q**h * total > model.n * comb(depth, h) * (q-p)**h:
-            return False
-    return True
+    groups = defaultdict(Counter)
+    for d, f in zip(model.depth[:, 0], model.ref[:, 0]):
+        groups[int(d)][int(f)] += 1
+    degree = max(groups)
+    coeff = [0] * (degree + 1)
+    # Elevate by u + (1-u) before adding depth d. Each coefficient of
+    # u^(d-h) (1-u)^h is scaled by (q-p)^h, so all arithmetic is exact.
+    for d in range(min(groups), degree + 1):
+        for h in range(d, 0, -1):
+            coeff[h] += (q-p) * coeff[h-1]
+        if counts := groups.get(d):
+            for h in range(max(counts) + 1):
+                coeff[h] += q**h * sum(n * comb(f, h) for f, n in counts.items() if f >= h)
+    # log(x) <= x-1: bounding the summed likelihood ratio by N suffices.
+    return all(coeff[h] <= model.n * comb(degree, h) * (q-p)**h for h in range(1, degree + 1))
 
 
 def _winner(table):
@@ -298,6 +319,7 @@ def _search(model, cap, free_seed, progress_callback=None):
         return table
     farthest = _pilot_centers(model, cap)
     weighted = _pilot_centers(model, cap, model.depth * model.scaling)
+    saturated = _saturated_rows(model) if cap >= 3 else None
     previous = None
     pilots = _PilotGeometry(model)
     for row, current in zip(table, pilots.seed_families(cap), strict=True):
@@ -318,6 +340,8 @@ def _search(model, cap, free_seed, progress_callback=None):
                 for imputed in (model.observed & ~model.measured)[model.seed_order].T:
                     if imputed.any() and not imputed.all():
                         starts.append(np.stack((pilots.center(imputed), pilots.center(~imputed))))
+            if k >= 3 and table[k-2].best is not None:
+                starts.append(_deviance_seed(model, table[k-2].best, saturated))
             seen = set()
             for free in starts:
                 if free is not None:

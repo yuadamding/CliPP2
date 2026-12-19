@@ -274,10 +274,11 @@ def dts_path(y, mask, capacity):
         starts_joint = _STARTS + int((y > 1.).any())
     previous = None
     for k in range(1, int(capacity)+1):
-        starts = 1 if scalar or k == 1 else starts_joint
+        starts = 1 if scalar or k == 1 else starts_joint + (k == 2)
         info = path.diagnostics[k] = dict(solver="anchored_monge" if scalar else "masked_lloyd",
-                                          starts=starts, failed_starts={}, reused=False)
+                                          starts=starts, duplicate_starts=0, failed_starts={}, reused=False)
         rng = np.random.default_rng(_SEED)
+        seen = set()
         best = None
         for j in range(starts):
             try:
@@ -286,8 +287,17 @@ def dts_path(y, mask, capacity):
                 elif k == 1:
                     part = _project(y, mask, np.ones((1, y.shape[1])))
                 else:
-                    seeds = _seed(y, mask, candidates, k, rng if 0 < j < _STARTS else None,
-                                  reducible=j == _STARTS)
+                    if j == starts_joint:  # K=2: crossed populations can defeat every row seed.
+                        seeds = np.vstack((np.ones(y.shape[1]), np.minimum(pooled, 1.)))
+                    else:
+                        seeds = _seed(y, mask, candidates, k, rng if 0 < j < _STARTS else None,
+                                      reducible=j == _STARTS)
+                    # Projection sorts and merges centers. Deduplicate after drawing the seed.
+                    key = frozenset(map(tuple, seeds))
+                    if key in seen:
+                        info["duplicate_starts"] += 1
+                        continue
+                    seen.add(key)
                     part = _lloyd(y, mask, seeds)
             except ProjectionError as error:
                 info["failed_starts"][j] = str(error)

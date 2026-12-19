@@ -104,6 +104,21 @@ def test_joint_unclipped_and_permuted():
         np.testing.assert_allclose(part.centers[part.labels], order)
 
 
+def test_joint_pooled_start():
+    for blocks, loss in (([[21, 28], [28, 21]], 49/18),
+                         ([[24, 29], [29, 24], [24, 30], [30, 24]], 41/24)):
+        y = np.repeat(blocks, 100//len(blocks), axis=0)/30
+        mask = np.ones_like(y, bool)
+        path = dts.dts_path(y, mask, 2)
+        part = path.partition(2)
+        check(y, mask, part)
+        assert part.counts.tolist() == [0, 100]
+        assert part.sse == pytest.approx(loss)
+        info = path.diagnostics[2]
+        assert info["starts"] == 13 and not info["failed_starts"]
+        assert info["duplicate_starts"] >= 12-len(blocks)
+
+
 def test_sweep_monotonicity_and_failed_order(monkeypatch):
     y = np.random.default_rng(5467).random((30, 2))
     mask = np.ones_like(y, bool)
@@ -120,6 +135,7 @@ def test_sweep_monotonicity_and_failed_order(monkeypatch):
     monkeypatch.setattr(dts, "_SWEEPS", 0)
     path = dts.dts_path(y, mask, 2)
     assert 2 in path.failures and path.free_seed(2) is None
-    assert len(path.diagnostics[2]["failed_starts"]) == 12
+    info = path.diagnostics[2]
+    assert len(info["failed_starts"]) + info["duplicate_starts"] == info["starts"] == 13
     with pytest.raises(dts.ProjectionError):
         path.partition(2)
