@@ -2,11 +2,11 @@
 
 from importlib import import_module
 
-__version__ = "2.0.0"
+__version__ = "1.1.0"
 
 _EXPORTS = {
-    "ClonalityResult": ".clonality",
     "FitConfig": ".config",
+    "ProjectionError": ".kernel.distance_set",
     "FitResult": ".workflow",
     "SelectionUnresolved": ".kernel.clonal_search",
     "TumorData": ".io.data",

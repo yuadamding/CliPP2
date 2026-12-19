@@ -1,6 +1,7 @@
 # CliPP2
 
-CliPP2 clusters mutations jointly across one or more tumor regions and estimates regional cancer cell fractions (CCFs) and mutation multiplicities.
+CliPP2 clusters mutations across one or more tumor regions by projecting their
+uncapped cancer cell fractions (CCFs) onto a set of bounded centers.
 
 ## Install
 
@@ -10,15 +11,26 @@ Requires Python 3.10+. From the repository root:
 python -m pip install .
 ```
 
-This CPU implementation needs no C++ compiler, CUDA, or PyTorch.
+CPU (default) needs no compiler or PyTorch. Optional CUDA accelerates binomial
+emissions only; geometry runs in NumPy on either device. With an NVIDIA GPU
+and compatible toolkit, build for your GPU (example: RTX 3080), then add
+`--device cuda` to the command below:
+
+```bash
+nvcc -O3 --fmad=false -std=c++17 -arch=sm_86 -Xcompiler -fPIC --shared \
+  src/CliPP2/kernel/fixed_emissions.cu -o fixed.so
+export CLIPP2_CUDA_LIBRARY="$PWD/fixed.so"
+```
 
 ## Run
 
 ```bash
-clipp2 fit --input-dir tumor/ --output-dir results/
+clipp2 fit --input-dir tumor/ --device cpu --output-dir results/
 ```
 
-Use a new output directory. Fits run on CPU; `--max-clusters` defaults to 20.
+Use a new output directory. `--cpu-threads` limits BLAS threads. Add
+`--diagnostics-json` for scores, counts and support on stdout. Unresolved fits
+exit with code 3 and publish no tables.
 
 ## Input
 
@@ -35,6 +47,7 @@ tumor/
 └── region2/          # same three files
 ```
 
+For a single region the three files can also be placed directly in `tumor/`.
 Folder names define tumor/region IDs. See the [runnable example](examples/README.md).
 Each region requires:
 
@@ -43,6 +56,38 @@ Each region requires:
 | `snv.txt` | `chromosome_index`, `position`, `ref_count`, `alt_count` |
 | `cna.txt` | `chromosome_index`, `start_position`, `end_position`, `major_cn`, `minor_cn`, `total_cn` |
 | `purity.txt` | One number in `(0, 1]`, without a header |
+
+Use one nonoverlapping, 1-based inclusive CN state per segment. Cover every
+locus in every region, including missing reads. Major CN must be positive and
+at least minor CN; total CN is their sum. Normal CN is two.
+
+### Alternative: `--input-file tumor.tsv[.gz]`
+
+Supply one row per mutation–region pair with `mutation_id`, `sample_id`,
+`alt_count`, `ref_count`, `count_observed` (0/1), `purity`, `segment_id`,
+`cn_state_id`, `cn_state_fraction` (1), `allele_a_cn` (major), `allele_b_cn` (minor).
+Optional REF/ALT alleles must agree across regions; use exact case for control columns.
+
+## Model
+
+At depth D, ALT count A, purity p and total CN C, compute
+`h = A(C − 2 + 2/p)/D`. Multiplicity m is h rounded to nearest (ties to even),
+clamped to [1, major CN]. Drop a mutation if any eligible positive-depth
+measurement has A = 0 or (3C − 2)A > 3mD. Retain mutations with measured support.
+Eligible missing reads (absent locus or `count_observed=0`) contribute zero ALT
+at the retained regional median depth, assuming absence. Observed zero depth
+and `input_excluded=1` do not contribute.
+
+A separate binomial mixture selects only capacity K, including the fixed
+all-ones reference C0. Minimize `−2 log L + (K−1)(R+1) log N` over qualified
+orders up to `min(N, --max-clusters)` (default limit 20), using N retained
+mutations and R regions. This BIC does not score the reported partition.
+
+Assign each raw vector (h/m, or zero for imputed reads) to its nearest center
+by unweighted squared distance on informative coordinates. One region uses
+exact dynamic programming; joint fits use multistart masked Lloyd updates,
+not a guaranteed global optimum. Centers are bounded to [0,1]; ties favor C0,
+then descending lexicographic order.
 
 ## Output
 
@@ -53,6 +98,27 @@ Each region requires:
 | `{tumor_id}_mutation_clusters.tsv` | `tumor_id`, `mutation_id`, `cluster_label`, `phi_<region>` for each region |
 | `{tumor_id}_cluster_centers.tsv` | `tumor_id`, `cluster_label`, `cluster_size`, `phi_<region>` for each region |
 | `{tumor_id}_mutation_region_multiplicity.tsv` | `tumor_id`, `mutation_id`, `region_id`, `phi`, `multiplicity_call` |
+
+C0 is always reported and may be empty. Unused free centers are dropped, so
+selected capacity, reported centers and occupied groups can differ. Unsupported
+free coordinates and excluded mutation–region CCFs are `NA`. Imputed reads have
+no multiplicity call; a valid measured call can survive an input exclusion.
+
+**`fraction_outside_reference` is not biological sMF.** It counts retained
+mutations outside C0. In one region all raw CCFs ≥1 go to C0, so the fraction
+can underestimate a genuinely high subclonal fraction.
+
+### Migration to 1.1.0 (diagnostic schema 20)
+
+| Earlier interface | Now |
+| --- | --- |
+| Posterior/MAP sMF, profiles and selective calls | Geometric counts and fraction only; do not pool endpoints |
+| `--clonality`, `--clonality-tsv`, `--smf-profile`, `--clonal-evidence`, `--gain-research` | Removed, including corresponding Python settings, evidence arguments and `ClonalityResult` |
+| `--missing-counts` / `missing_counts` | Removed; zero ALT is the only imputation policy |
+| Multiple assignment objects | `FitResult.partition` for geometry, `FitResult.order` for BIC |
+
+Use [5467a83](https://github.com/yuadamding/CliPP2/commit/5467a830199a9e628bb98bf257fdc8ade5f474f1)
+to reproduce legacy outputs.
 
 ## Contact
 

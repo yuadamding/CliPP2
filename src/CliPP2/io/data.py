@@ -1,14 +1,13 @@
 """Validated mutation–region evidence and its distinct read masks."""
 
 from collections.abc import Mapping
-from dataclasses import InitVar, dataclass, field
+from dataclasses import dataclass, field
 from decimal import Decimal
 from types import MappingProxyType
 from warnings import warn
 
 import numpy as np
 
-from ..config import DEFAULT_MISSING_COUNTS, validate_missing_counts
 from . import _identifier, _safe_tumor_id
 
 
@@ -27,12 +26,13 @@ def freeze_record(value):
 
 
 def _regional_calls(alt, depth, major, minor, purity):
-    """Exact ties-to-even calls and CP eligibility for observed positive depths."""
+    """Compute the call, CP filter and uncapped CCF from the same rational dose."""
     # Use the region's canonical decimal purity p/q, not its binary approximation.
     p, q = Decimal(str(purity)).as_integer_ratio()
-    # Bound every product before using int64; fall back to Python integers.
+    # Use fast division only if both operands are exact in binary64. Otherwise
+    # Python integer division rounds the rational once, even for very large p/q.
     bound = 6 * q * int(depth.max()) * int(major.max())
-    integer = np.int64 if bound < 2**63 else np.frompyfunc(int, 1, 1)
+    integer = np.int64 if bound < 2**53 else np.frompyfunc(int, 1, 1)
     alt, depth, major, minor = map(integer, (alt, depth, major, minor))
     total = major + minor
     numerator = alt * ((total - 2) * p + 2 * q)
@@ -42,7 +42,8 @@ def _regional_calls(alt, depth, major, minor, purity):
     up = (twice > denominator) | ((twice == denominator) & (whole % 2 == 1))
     calls = np.clip(whole + up, 1, major)
     # For ALT > 0, 0 < CP <= 1.5 iff (3 * total_CN - 2) * ALT <= 3 * m * depth.
-    return calls, (alt == 0) | ((3 * total - 2) * alt > 3 * calls * depth)
+    failed = (alt == 0) | ((3 * total - 2) * alt > 3 * calls * depth)
+    return calls, failed, numerator / (denominator * calls)
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,14 +64,12 @@ class TumorData:
     mapping_genuine: np.ndarray | None = None
     count_imputed: np.ndarray | None = None
     read_count_report: Mapping = field(default_factory=dict)
-    missing_counts: InitVar[str] = DEFAULT_MISSING_COUNTS
-    segment_ids: tuple[tuple[str, ...], ...] | None = field(default=None, repr=False)
+    raw_ccf: np.ndarray = field(init=False, repr=False)
     fixed_multiplicity: np.ndarray = field(init=False, repr=False)
     empirical_cp_failed: np.ndarray = field(init=False, repr=False)
     empirical_cp_excluded: np.ndarray = field(init=False, repr=False)
 
-    def __post_init__(self, missing_counts):
-        validate_missing_counts(missing_counts)
+    def __post_init__(self):
         object.__setattr__(self, "tumor_id", _safe_tumor_id(self.tumor_id))
         for name in ("mutation_ids", "region_ids"):
             ids = tuple(getattr(self, name))
@@ -80,17 +79,6 @@ class TumorData:
                 _identifier(value, name=name)
             object.__setattr__(self, name, ids)
         shape = len(self.mutation_ids), len(self.region_ids)
-        if self.segment_ids is not None:
-            if not isinstance(self.segment_ids, (list, tuple)) or any(
-                    not isinstance(row, (list, tuple)) for row in self.segment_ids):
-                raise ValueError("segment_ids must be a mutation-by-region grid")
-            segments = tuple(tuple(row) for row in self.segment_ids)
-            if (len(segments) != shape[0] or any(len(row) != shape[1] for row in segments)
-                    or any(not isinstance(s, str) for row in segments for s in row)):
-                raise ValueError("segment_ids must be aligned strings")
-            for segment in {s for row in segments for s in row}:
-                _identifier(segment, name="segment_id")
-            object.__setattr__(self, "segment_ids", segments)
         for name in ("alt_counts", "total_counts", "purity", "major_cn", "minor_cn"):
             values = np.asarray(getattr(self, name))
             if values.shape != shape or values.dtype.kind not in "iuf" or not np.isfinite(values).all():
@@ -126,10 +114,11 @@ class TumorData:
         # Preprocessing availability is independent of eligibility and imputation.
         available = self.count_observed & self.mapping_genuine & (self.total_counts > 0)
         calls = np.full(shape, np.nan)
+        raw = np.zeros(shape)
         failed = np.zeros(shape, dtype=bool)
         for j in np.flatnonzero(available.any(axis=0)):
             idx = available[:, j], j
-            calls[idx], failed[idx] = _regional_calls(
+            calls[idx], failed[idx], raw[idx] = _regional_calls(
                 self.alt_counts[idx], self.total_counts[idx], self.major_cn[idx],
                 self.minor_cn[idx], self.purity[0, j])
         object.__setattr__(self, "fixed_multiplicity", readonly_array(calls))
@@ -156,7 +145,11 @@ class TumorData:
             object.__setattr__(self, "total_counts", readonly_array(depth))
             object.__setattr__(self, "alt_counts", readonly_array(np.where(missing, 0., self.alt_counts)))
         object.__setattr__(self, "count_imputed", readonly_array(missing))
-        report.update(policy=missing_counts, imputed_pairs=int(missing.sum()), regional_medians=medians)
+        # Inactive coordinates are neutral placeholders. Only informative
+        # zeros from missing reads participate in projection.
+        raw[~self.informative] = 0.
+        object.__setattr__(self, "raw_ccf", readonly_array(raw))
+        report.update(policy="zero_alt", imputed_pairs=int(missing.sum()), regional_medians=medians)
         object.__setattr__(self, "read_count_report", freeze_record(report))
 
     def _imputed_depths(self, missing):

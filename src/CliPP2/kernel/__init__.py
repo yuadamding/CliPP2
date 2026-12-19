@@ -1,1 +1,1 @@
-"""Numerical operations for CliPP2's fixed-multiplicity mixture."""
+"""CCF projection and auxiliary mixture order selection."""

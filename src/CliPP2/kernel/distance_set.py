@@ -1,273 +1,293 @@
-"""Occupied distance-to-set clustering with an immutable all-ones centroid."""
-from collections.abc import Mapping
-from dataclasses import dataclass
+"""Unweighted projection of uncapped CCFs. No mixture parameters enter this module."""
+from dataclasses import dataclass, field
+from fractions import Fraction
+from math import fsum
+from numbers import Integral
 
 import numpy as np
-from scipy.optimize import linear_sum_assignment
-from scipy.special import xlog1py, xlogy
 
-from ..io.data import freeze_record, readonly_array
-from .clonal_mixture import duplicate_centers, full_centers, negligible_change
+from ..io.data import readonly_array
 
 
-class InfeasiblePartition(ValueError):
-    """The requested assignment has insufficient support."""
+_STARTS, _SWEEPS, _SEED = 12, 300, 5467
 
 
-class CollapsedPartition(InfeasiblePartition):
-    """Distinct occupied groups have identical fully supported CCFs."""
-
-
-class DistanceConvergenceError(RuntimeError):
-    """A numerical start failed before completing the common schedule."""
-
-
-# On [0, 1], each bisection moves the midpoint by an exact power of two.
-_MIDPOINT_STEPS = tuple(.25 * .5**i for i in range(42))
-_OUTER_STEPS = 28
-_SWEEPS = 100
-_TOLERANCE = 1e-12
-_EXPONENTS = range(-2, 6)
+class ProjectionError(RuntimeError):
+    """No valid geometric solution for the selected capacity."""
 
 
 @dataclass(frozen=True, slots=True)
 class Partition:
     labels: np.ndarray
-    free_centers: np.ndarray
-    supported: np.ndarray
-    counts: np.ndarray
-    terminal_objective: float | None
-    diagnostics: Mapping
+    centers: np.ndarray
+    support: np.ndarray
+    sse: float
+    counts: np.ndarray = field(init=False)
 
     def __post_init__(self):
-        for field in ("labels", "free_centers", "supported", "counts"):
-            object.__setattr__(self, field, readonly_array(getattr(self, field)))
-        object.__setattr__(self, "diagnostics", freeze_record(self.diagnostics))
+        for name in ("labels", "centers", "support"):
+            object.__setattr__(self, name, readonly_array(getattr(self, name)))
+        counts = np.bincount(self.labels, minlength=len(self.centers))
+        object.__setattr__(self, "counts", readonly_array(counts))
 
 
-def penalty_schedule(model):
-    scale = np.median((model.depth * model.scaling)[model.observed])
-    levels = tuple(float(scale * 4.**j) for j in _EXPONENTS)
-    if not np.isfinite(levels).all() or min(levels) <= 0:
-        raise ValueError("Continuation needs a finite positive effective depth scale")
-    return levels
+def _inputs(y, mask):
+    y, mask = np.asarray(y, float), np.asarray(mask)
+    if (y.ndim != 2 or not all(y.shape) or y.shape != mask.shape or mask.dtype.kind != "b"
+            or not mask.any(axis=1).all() or not np.isfinite(y[mask]).all() or (y[mask] < 0).any()):
+        raise ValueError("Require finite nonnegative CCFs with at least one included coordinate per row")
+    return np.where(mask, y, 0.), mask
 
 
-def squared_distances(model, x, centers):
-    """Unnormalized distances; no pairwise mutation matrix or N x K x R tensor."""
-    cost = np.empty((model.n, len(centers)))
-    for j, center in enumerate(centers):
-        delta = np.where(model.observed, x - center, 0.)
-        cost[:, j] = np.einsum("ij,ij->i", delta, delta)
-    cost[~np.isfinite(model.log_clonal), 0] = np.inf
-    return cost
+def _distance(y, mask, center):
+    return np.square(np.where(mask, y-center, 0.)).sum(axis=1)
 
 
-def _occupied(labels, n, k):
-    return (labels.shape == (n,) and labels.dtype.kind in "iu" and
-            np.all((labels >= 0) & (labels < k))
-            and np.bincount(labels.astype(int, copy=False), minlength=k).all())
+def _project(y, mask, centers):
+    # Canonical descending lexicographic order. Reference always wins ties.
+    c = np.unique(centers, axis=0)[::-1]
+    if y.shape[1] == 1:
+        # Round each cut *up* to the first binary64 observation in the upper
+        # cell. Nearest rounding alone can change a one-ULP decision.
+        cuts = []
+        for high, low in zip(c[:-1, 0], c[1:, 0]):
+            mid = (Fraction(high) + Fraction(low)) / 2
+            x = float(mid)
+            cuts.append(np.nextafter(x, np.inf) if x < mid else x)
+        z = len(c)-1 - np.searchsorted(cuts[::-1], y[:, 0], side="right")
+        loss = np.square(y[:, 0] - c[z, 0])
+    else:
+        z = np.zeros(len(y), dtype=np.intp)
+        loss = _distance(y, mask, c[0])
+        for j, center in enumerate(c[1:], 1):
+            cost = _distance(y, mask, center)
+            z[cost < loss] = j
+            np.minimum(loss, cost, out=loss)
+    try:
+        sse = fsum(loss)  # Reordering rows for seeding must not perturb replay.
+    except OverflowError as exc:
+        raise ProjectionError("Nonfinite squared distance") from exc
+    if not np.isfinite(sse):
+        raise ProjectionError("Nonfinite squared distance")
+    # Unused rows cannot change a nearest assignment. Keep C0 even if empty.
+    keep = np.zeros(len(c), dtype=bool)
+    keep[0] = keep[z] = True
+    c, z = c[keep], keep.cumsum()[z] - 1
+    support = np.zeros(c.shape, dtype=np.intp)
+    np.add.at(support, z, mask)
+    return Partition(z, c, support, sse)
 
 
-def assign_occupied(cost, incumbent=None, *, order=None):
-    """Match distinct representatives at minimum excess over independent minima."""
-    cost = np.asarray(cost, dtype=float)
-    if cost.ndim != 2 or not all(cost.shape) or np.isnan(cost).any() or np.any(cost < 0):
-        raise ValueError("Expected nonnegative distances in a nonempty N by K matrix")
-    n, k = cost.shape
-    base = cost.min(axis=1)
-    if n < k or not np.isfinite(base).all():
-        raise InfeasiblePartition("Not enough mutations or no feasible label for a mutation")
-    labels = cost.argmin(axis=1)
-    if not np.bincount(labels, minlength=k).all():
-        try:
-            excess = cost - base[:, None]
-            if order is not None:
-                excess = excess[order]
-            rows, cols = linear_sum_assignment(excess.T)
-        except ValueError as exc:
-            raise InfeasiblePartition("No distinct feasible representatives") from exc
-        if order is not None:
-            cols = order[cols]
-        if len(rows) != k or not np.isfinite(cost[cols, rows]).all():
-            raise InfeasiblePartition("No distinct feasible representatives")
-        labels[cols] = rows
-    if incumbent is not None:
-        incumbent = np.asarray(incumbent)
-        if not _occupied(incumbent, n, k):
-            raise ValueError("Incumbent must occupy all labels")
-        index = np.arange(n)
-        old = cost[index, incumbent].sum()
-        if np.isfinite(old) and old - cost[index, labels].sum() <= _TOLERANCE * max(1., old):
-            return incumbent
-    return labels
+def project(y, mask, centers):
+    """Assign to supplied centers, merging duplicates and dropping empty free cells."""
+    y, mask = _inputs(y, mask)
+    c = np.asarray(centers, float)
+    if (c.ndim != 2 or c.shape[1] != y.shape[1] or not np.all((c >= 0.) & (c <= 1.))
+            or not (c == 1.).all(axis=1).any()):
+        raise ProjectionError("Require bounded centers including the all-ones reference")
+    return _project(y, mask, c)
 
 
-def _latent(a, f, s, target, penalty):
-    # Endpoint derivatives must be tested before clearing x(1-sx).
-    lower = (a == 0.) & (s * f >= penalty * target)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        upper = -a + np.where(f == 0., 0., s * f / (1. - s)) + penalty * (1. - target) <= 0.
-    x = upper.astype(float)
-    interior = ~(lower | upper)
-    if interior.any():
-        a, f, s, target = (v[interior] for v in (a, f, s, target))
-        mid = np.full(a.shape, .5)
-        sd = s * (a + f)
-        for step in _MIDPOINT_STEPS:
-            negative = sd * mid - a + penalty * (mid - target) * mid * (1. - s * mid) < 0.
-            mid += np.where(negative, step, -step)
-        x[interior] = mid
-    return x
+def _means(y, part):
+    # y is zero off-mask. Unsupported coordinates retain their working values.
+    means = part.centers.copy()
+    for r, count in enumerate(part.support.T):
+        total = np.bincount(part.labels, y[:, r], minlength=len(count))
+        np.divide(total, count, out=means[:, r], where=count > 0)
+    means[0] = 1.
+    return np.minimum(means, 1.)
 
 
-def update_latent_ccf(model, targets, penalty):
-    if not np.isfinite(penalty) or penalty < 0:
-        raise ValueError("Expected a finite nonnegative penalty")
-    if not penalty:
-        return model.pilots.copy()
-    mask = model.observed
-    x = np.full(mask.shape, np.nan)
-    x[mask] = _latent(model.alt[mask], model.ref[mask], model.scaling[mask],
-                      np.asarray(targets)[mask], penalty)
-    return x
+def validate_projection(y, mask, part):
+    """Require canonical nearest labels, matching support, SSE and bounded means."""
+    y, mask = _inputs(y, mask)
+    replay = project(y, mask, part.centers)
+    if (not np.array_equal(replay.labels, part.labels)
+            or not np.array_equal(replay.centers, part.centers)
+            or not np.array_equal(replay.support, part.support)
+            or replay.sse != part.sse
+            or not np.allclose(_means(y, replay), replay.centers, rtol=1e-11, atol=1e-14)):
+        raise ProjectionError("Inconsistent CCF projection")
 
 
-def profiled_costs(model, centers, penalty):
-    """Minimize each observed latent CCF anew for every proposed membership."""
-    i, r = np.nonzero(model.observed)
-    a, f, s = model.alt[i, r], model.ref[i, r], model.scaling[i, r]
-    costs = np.empty((model.n, len(centers)))
-    for j, center in enumerate(centers):
-        target = center[r]
-        x = _latent(a, f, s, target, penalty)
-        p = s * x
-        loss = .5 * penalty * (x - target)**2 - xlogy(a, p) - xlog1py(f, -p)
-        costs[:, j] = np.bincount(i, weights=loss, minlength=model.n)
-    costs[~np.isfinite(model.log_clonal), 0] = np.inf
-    return costs
+def _extend(previous, w, s, t, scale, j):
+    """One Monge DP row. Leftmost optimal cuts increase monotonically."""
+    n = len(w) - 1
+    costs, cuts = [0] * (n+1), [0] * (n+1)
+
+    def solve(first, last, left, right):
+        if first > last:
+            return
+        i = (first + last) // 2
+        wi, si, ti = w[i], s[i], t[i]
+        lowest = None
+        for h in range(left, min(i-1, right)+1):
+            weight, total = wi-w[h], si-s[h]
+            # Exact SSE of the rounded mean. Floating moments can lose an
+            # entire near-coincident block after prefix subtraction.
+            p, q = (total / (weight*scale)).as_integer_ratio()
+            u = p << (scale.bit_length() - q.bit_length())
+            loss = previous[h] + ti-t[h] + u*(weight*u - 2*total)
+            if lowest is None or loss < lowest:
+                lowest, best = loss, h
+        costs[i], cuts[i] = lowest, best
+        solve(first, i-1, left, best)
+        solve(i+1, last, best, right)
+
+    solve(j, n, j-1, n-1 if j > 1 else 0)
+    return costs, cuts
 
 
-def solve_continuous_block(model, labels, k, penalty):
-    """For each free group-region, bisect sum(t - x_i(t)), a monotone score."""
-    i, r = np.nonzero(model.observed & (labels[:, None] != 0))
-    group = (labels[i] - 1) * model.r + r
-    a, f, s = model.alt[i, r], model.ref[i, r], model.scaling[i, r]
-    size = (k - 1) * model.r
-    counts = np.bincount(group, minlength=size)
-    lo, hi = np.zeros(size), np.ones(size)
-    for _ in range(_OUTER_STEPS):
-        t = .5 * (lo + hi)
-        latent = _latent(a, f, s, t[group], penalty)
-        score = np.bincount(group, weights=t[group] - latent, minlength=size)
-        lo = np.where(score <= 0., t, lo)
-        hi = np.where(score >= 0., t, hi)
-    fallback = np.tile(model.pooled_pilots, k - 1)
-    free = np.where(counts, .5 * (lo + hi), fallback)
-    centers = full_centers(free.reshape(k - 1, model.r))
-    targets = centers[labels]
-    x = update_latent_ccf(model, targets, penalty)
-    sums = np.bincount(group, weights=x[i, r], minlength=size)
-    means = np.divide(sums, counts, out=fallback, where=counts > 0)
-    mask = model.observed & (x > 0.) & (x < 1.)
-    p = model.scaling[mask] * x[mask]
-    residual = (model.depth[mask] * p - model.alt[mask]
-                + penalty * (x[mask] - targets[mask]) * x[mask] * (1. - p))
-    return x, centers, dict(
-        max_interior_polynomial_residual=float(np.max(np.abs(residual), initial=0.)),
-        max_mean_residual=float(np.max(np.abs(free - means), initial=0.)))
+def _scalar_centers(y, capacity):
+    """One shared exact DP over distinct values below one; overshoot loss is constant."""
+    v, mass = np.unique(y[y < 1.], return_counts=True)
+    ratios = [x.as_integer_ratio() for x in v]
+    # Scale to integer dyadics including enough bits for all binary64 block
+    # means. A positive mean is >= the smallest quantum divided by N.
+    bits = max((q.bit_length()-1 for _, q in ratios), default=0)
+    scale = 1 << min(1074, bits + len(y).bit_length() + 52)
+    w, s, t = [0], [0], [0]
+    for a, (p, q) in zip(mass.tolist(), ratios, strict=True):
+        x = p * (scale//q)
+        w.append(w[-1]+a)
+        s.append(s[-1]+a*x)
+        t.append(t[-1]+a*x*x)
+    ref = [a*scale**2 - 2*b*scale + d for a, b, d in zip(w, s, t)]
+    costs, cuts = [0], []
+    best = (ref[-1], 0, 0)
+    for j in range(capacity):
+        if 0 < j <= len(v):
+            costs, row = _extend(costs, w, s, t, scale, j)
+            cuts.append(row)
+            best = min(best, min((costs[i]+ref[-1]-ref[i], j, i) for i in range(j, len(w))))
+        _, used, i = best
+        c = [1.]
+        for h in reversed(range(used)):
+            start = cuts[h][i]
+            c.append((s[i]-s[start])/((w[i]-w[start])*scale))
+            i = start
+        yield np.array(c)[:, None]
 
 
-def occupancy_diagnostics(cost, labels):
-    nearest = cost.argmin(axis=1)
-    rows = np.arange(len(labels))
-    excess = cost[rows, labels] - cost[rows, nearest]
-    # Matching can move the only nearest clonal row to another empty group.
-    return dict(unconstrained_clonal=int(np.count_nonzero(nearest == 0)),
-                forced_clonal=not np.any((labels == 0) & (nearest == 0)),
-                forced_labels=int(np.count_nonzero(nearest != labels)),
-                excess_cost=float(excess.sum()))
-
-
-def fit_distance_set(model, initial_centers, levels=None, *, seen=None):
-    """Solve all levels; only a converged final level can supply labels."""
-    k = len(initial_centers)
-    if (initial_centers.shape != (k, model.r) or k < 1 or not np.all(initial_centers[0] == 1.)
-            or not np.isfinite(initial_centers).all() or np.any((initial_centers < 0.) | (initial_centers > 1.))):
-        raise ValueError("Expected finite K by R CCFs with fixed clonal row zero")
-    levels = penalty_schedule(model) if levels is None else tuple(levels)
-    if not levels or not np.isfinite(levels).all() or min(levels) <= 0.:
-        raise ValueError("Expected a nonempty positive finite penalty schedule")
-    cost = squared_distances(model, model.pilots, initial_centers)
-    labels = assign_occupied(cost, order=model.seed_order)
-    initial = occupancy_diagnostics(cost, labels)
-    sweeps = []
-    profile_moves = 0
-    mask = model.observed
-    rows = np.arange(model.n)
-    for level, penalty in enumerate(levels, 1):
-        # Each level restarts from labels alone. Preserve their order for ties.
-        if seen is not None:
-            key = levels[level-1:], labels.tobytes()
-            if key in seen:
-                return None
-            seen.add(key)
-        previous = None
-        for sweep in range(1, _SWEEPS + 1):
-            x, centers, residuals = solve_continuous_block(model, labels, k, penalty)
-            p = model.scaling[mask] * x[mask]
-            nll = -float((xlogy(model.alt[mask], p) + xlog1py(model.ref[mask], -p)).sum())
-            cost = squared_distances(model, x, centers)
-            objective = nll + .5 * penalty * float(cost[rows, labels].sum())
-            if not np.isfinite(objective):
-                raise DistanceConvergenceError("Nonfinite distance-to-set objective")
-            if previous is not None and objective > previous + _TOLERANCE * max(1., previous):
-                raise DistanceConvergenceError("Distance-to-set objective increased within a level")
-            updated = assign_occupied(cost, labels, order=model.seed_order)
-            if level == len(levels) and np.array_equal(updated, labels):
-                # At large penalties x is pinned to the incumbent. Compare
-                # alternatives after optimizing x, not at its incumbent value.
-                cost = profiled_costs(model, centers, penalty)
-                updated = assign_occupied(cost, labels, order=model.seed_order)
-                previous = float(cost[rows, updated].sum())
-                profile_moves += int(not np.array_equal(updated, labels))
-            else:
-                previous = nll + .5 * penalty * float(cost[rows, updated].sum())
-            if np.array_equal(updated, labels):
-                sweeps.append(sweep)
+def _seed(y, mask, candidates, k, rng):
+    """Farthest first or D² sampling, retrying duplicate clipped candidates."""
+    seeds = [np.ones(y.shape[1])]
+    seen = {tuple(seeds[0])}
+    cost = _distance(y, mask, seeds[0])
+    for _ in range(1, k):
+        total = cost.sum()
+        if not np.isfinite(total):
+            raise ProjectionError("Nonfinite seeding distance")
+        if not total:
+            break
+        i = cost.argmax() if rng is None else rng.choice(len(y), p=cost/total)
+        if tuple(candidates[i]) in seen:
+            i = next((j for j in np.argsort(-cost, kind="stable")
+                      if tuple(candidates[j]) not in seen), None)
+            if i is None:
                 break
-            labels = updated
-        else:
-            raise DistanceConvergenceError(f"Label sweeps exhausted at penalty {penalty:g}")
-
-    diagnostics = dict(initial=initial, sweeps=tuple(sweeps), profile_moves=profile_moves,
-                       **residuals, **occupancy_diagnostics(cost, labels),
-                       max_deviation=float(np.max(np.abs(x[mask] - centers[labels][mask]))))
-    return labels, objective, diagnostics
+        seeds.append(candidates[i])
+        seen.add(tuple(candidates[i]))
+        np.minimum(cost, _distance(y, mask, candidates[i]), out=cost)
+    return np.stack(seeds)
 
 
-def refit_partition(model, labels, k, terminal_objective=None, diagnostics=None):
-    """Fit unpenalized hard centers once. Unsupported coordinates seed scoring only."""
-    labels = np.asarray(labels)
-    if not _occupied(labels, model.n, k):
-        raise InfeasiblePartition("Every cluster including the clonal group must be occupied")
-    labels = labels.astype(int, copy=False)
-    if not np.isfinite(model.log_clonal[labels == 0]).all():
-        raise InfeasiblePartition("Impossible clonal emission")
-    free = np.empty((k - 1, model.r))
-    supported = np.empty_like(free, dtype=bool)
-    for j in range(k - 1):
-        group = labels == j + 1
-        supported[j] = model.observed[group].any(axis=0)
-        free[j] = model.center_mle(group.astype(float), model.pooled_pilots)
-    centers = full_centers(np.where(supported, free, np.nan))
+def _lloyd(y, mask, centers):
+    part = _project(y, mask, centers)
+    for _ in range(_SWEEPS):
+        updated = _project(y, mask, _means(y, part))
+        if updated.sse > part.sse + 64*np.finfo(float).eps*(1.+part.sse):
+            raise ProjectionError("Increasing Lloyd objective")
+        if np.array_equal(updated.centers, part.centers):
+            return updated
+        part = updated
+    raise ProjectionError("Lloyd sweep limit")
 
-    def equivalent(i, j):
-        # Only the conditional likelihood of group j changes if it joins i.
-        group = labels == j
-        before = model.regional_columns(centers[j])[group].sum()
-        return negligible_change(before, model.log_ratio(centers[j], centers[i], group).sum())
 
-    if duplicate_centers(centers, equivalent):
-        raise CollapsedPartition("Duplicate fully supported conditional centers")
-    return Partition(labels, free, supported, np.bincount(labels), terminal_objective, diagnostics or {})
+class _Path:
+    """Retain only centers, support and loss; re-project the winner in input order."""
+
+    def __init__(self, y, mask):
+        self._y, self._mask = readonly_array(y), readonly_array(mask)
+        self._sets, self.failures, self.diagnostics = {}, {}, {}
+
+    def free_seed(self, k):
+        if k in self._sets:
+            centers, support, _ = self._sets[k]
+            if len(centers) == k and (support[1:] > 0).all():
+                return centers[1:].copy()
+        return None
+
+    def partition(self, k):
+        if k not in self._sets:
+            raise ProjectionError(self.failures.get(k, "Unknown projection capacity"))
+        centers, support, loss = self._sets[k]
+        part = _project(self._y, self._mask, centers)
+        if not np.array_equal(part.support, support) or part.sse != loss:
+            raise ProjectionError("Stored projection did not replay")
+        return part
+
+
+def dts_path(y, mask, capacity):
+    """All capacities from the same raw observations. Joint optima are local."""
+    if isinstance(capacity, bool) or not isinstance(capacity, Integral) or capacity < 1:
+        raise ValueError("Require positive integer capacity")
+    y, mask = _inputs(y, mask)
+    path = _Path(y, mask)
+    scalar = y.shape[1] == 1
+    if scalar:
+        plans = _scalar_centers(y[:, 0], capacity)
+    else:
+        # Canonical data order makes reductions and RNG draws independent of IDs.
+        order = np.lexsort(np.column_stack((mask, y)).T[::-1])
+        y, mask = y[order], mask[order]
+        pooled = y.sum(axis=0) / np.maximum(1, mask.sum(axis=0))
+        candidates = np.minimum(np.where(mask, y, pooled), 1.)
+    previous = None
+    for k in range(1, int(capacity)+1):
+        starts = 1 if scalar or k == 1 else _STARTS
+        info = path.diagnostics[k] = dict(solver="anchored_monge" if scalar else "masked_lloyd",
+                                          starts=starts, failed_starts={}, reused=False)
+        rng = np.random.default_rng(_SEED)
+        best = None
+        for j in range(starts):
+            try:
+                if scalar:
+                    part = _project(y, mask, next(plans))
+                elif k == 1:
+                    part = _project(y, mask, np.ones((1, y.shape[1])))
+                else:
+                    seeds = _seed(y, mask, candidates, k, rng if j else None)
+                    part = _lloyd(y, mask, seeds)
+            except ProjectionError as error:
+                info["failed_starts"][j] = str(error)
+                continue
+            if best is None or (part.sse, len(part.centers)) < (best.sse, len(best.centers)):
+                best = part
+        if best is None:
+            path.failures[k] = f"No converged DTS projection at K={k}"
+            continue
+        # Scalar DP compares exact costs: a rounded SSE tie can hide a strict improvement.
+        if not scalar and previous is not None and (previous.sse, len(previous.centers)) <= (best.sse, len(best.centers)):
+            best, info["reused"] = previous, True
+        path._sets[k] = best.centers, best.support, best.sse
+        ambiguous = np.zeros(len(y), dtype=bool)
+        if not mask.all():
+            for center in best.centers[1:]:
+                ambiguous |= np.all(~mask | (center == 1.), axis=1)
+        info.update(sse=best.sse, center_rows=len(best.centers),
+                    reference_indistinguishable_rows=int(ambiguous.sum()),
+                    occupied_k=int(np.count_nonzero(best.counts)))
+        previous = best
+    return path
+
+
+def scalar_path(y, capacity):
+    values = np.asarray(y, float)
+    if values.ndim != 1:
+        raise ValueError("Expected a scalar CCF vector")
+    return dts_path(values[:, None], np.ones((len(values), 1), bool), capacity)
+
+
+def joint_fit(y, mask, k):
+    return dts_path(y, mask, k).partition(k)

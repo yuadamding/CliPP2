@@ -8,7 +8,6 @@ from pathlib import Path
 
 import numpy as np
 
-from ..config import DEFAULT_MISSING_COUNTS, validate_missing_counts
 from . import TumorTxtError, _finite_float, _identifier, _safe_tumor_id
 from .data import TumorData
 
@@ -168,7 +167,7 @@ def _normalize_row(row, alleles, *, row_number):
     return mutation_id, sample_id, purity, segment_id, (allele_a, allele_b), counts, genuine
 
 
-def _prepare(tumor_id, parsed, *, missing_counts):
+def _prepare(tumor_id, parsed):
     rows, segments, purities = {}, {}, {}
     for mutation, region, purity, segment_id, pair, counts, genuine in parsed:
         unit = mutation, region
@@ -179,7 +178,7 @@ def _prepare(tumor_id, parsed, *, missing_counts):
             raise TumorTxtError(f"CN pair is inconsistent within region/segment {segment!r}.")
         if purities.setdefault(region, purity) != purity:
             raise TumorTxtError(f"purity must be constant across sample {region!r}.")
-        rows[unit] = (*counts, *pair, genuine, segment_id)
+        rows[unit] = (*counts, *pair, genuine)
 
     mutations = tuple(sorted({mutation for mutation, _ in rows}))
     regions = tuple(sorted(purities))
@@ -190,18 +189,15 @@ def _prepare(tumor_id, parsed, *, missing_counts):
 
     dtype = [("alt_counts", float), ("total_counts", float), ("count_observed", bool),
              ("input_excluded", bool), ("major_cn", float), ("minor_cn", float), ("mapping_genuine", bool)]
-    segment_ids = tuple(tuple(rows[m, r][-1] for r in regions) for m in mutations)
-    cells = (rows.pop(key)[:-1] for key in product(mutations, regions))
+    cells = (rows.pop(key) for key in product(mutations, regions))
     grid = np.fromiter(cells, dtype=dtype, count=len(rows)).reshape(len(mutations), len(regions))
     del rows, cells, segments
     return TumorData(tumor_id, mutations, regions, purity=np.broadcast_to([purities[r] for r in regions], grid.shape),
-                     missing_counts=missing_counts, segment_ids=segment_ids,
                      **{name: grid[name] for name in grid.dtype.names})
 
 
-def load_tumor_txt(path: str | Path, *, missing_counts=DEFAULT_MISSING_COUNTS) -> TumorData:
+def load_tumor_txt(path: str | Path) -> TumorData:
     """Validate the full input, filter measured empirical CP, then resolve missing reads."""
-    validate_missing_counts(missing_counts)
     path = Path(path).resolve()
     if path.is_dir():
         from .region_files import read_region_directory
@@ -210,4 +206,4 @@ def load_tumor_txt(path: str | Path, *, missing_counts=DEFAULT_MISSING_COUNTS) -
         tumor_id, _, source = _read_text_table(path)
         alleles = {}
         rows = (_normalize_row(row, alleles, row_number=n) for n, row in enumerate(source, 1))
-    return _prepare(tumor_id, rows, missing_counts=missing_counts)
+    return _prepare(tumor_id, rows)

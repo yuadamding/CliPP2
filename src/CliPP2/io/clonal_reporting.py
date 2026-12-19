@@ -1,7 +1,6 @@
-"""Frozen contiguous assignments and three-table publication."""
+"""Publish only the validated geometric partition."""
 from contextlib import suppress
 import csv
-from dataclasses import dataclass, fields
 from math import isnan
 import os
 from pathlib import Path
@@ -9,84 +8,48 @@ import tempfile
 
 import numpy as np
 
-from ..kernel.clonal_mixture import full_centers
 from . import _safe_tumor_id
-from .data import readonly_array
 
 
-OUTPUT_SCHEMA = 19
+OUTPUT_SCHEMA = 20
 OUTPUT_SUFFIXES = ("mutation_clusters.tsv", "cluster_centers.tsv",
                    "mutation_region_multiplicity.tsv")
 
 
-@dataclass(frozen=True)
-class BiologicalAssignment:
-    """Biological labels and centers with unchanged preprocessing estimates."""
-
-    mutation_ids: tuple
-    region_ids: tuple
-    component_labels: np.ndarray
-    labels: np.ndarray
-    centers: np.ndarray
-    proportions: np.ndarray
-    ccf: np.ndarray
-    multiplicities: np.ndarray
-
-    def __post_init__(self):
-        for field in fields(self):
-            value = getattr(self, field.name)
-            if isinstance(value, np.ndarray):
-                object.__setattr__(self, field.name, readonly_array(value))
-
-
-def assign_biological(model, partition):
-    """Mask unsupported coordinates of the decoded mixture in public order."""
-    free, supported = partition.free_centers, partition.supported
-    z, counts = partition.labels, partition.counts
-    k = len(counts)
-    if (k < 1 or free.shape != (k - 1, model.r) or supported.shape != free.shape
-            or not np.isfinite(free).all() or np.any((free < 0.) | (free > 1.))
-            or z.shape != (model.n,) or np.any(counts < 0)
-            or not np.array_equal(np.bincount(z, minlength=k), counts)):
-        raise ValueError("Invalid hard partition")
-    if not np.isfinite(model.log_clonal[z == 0]).all():
-        raise ValueError("Clonal label has no finite clonal evidence")
-
-    # An empty interval still represents a fitted component, not an absent fit.
-    centers = full_centers(np.where(supported | (counts[1:, None] == 0), free, np.nan))
-    ccf = centers[z]
-    ccf[model.excluded] = np.nan
-    return BiologicalAssignment(model.mutation_ids, model.region_ids, np.arange(k), z,
-                                centers, counts / model.n, ccf, model.fixed_multiplicity)
-
-
-def _rows(tumor, a, suffix):
-    phi = tuple("phi_" + r for r in a.region_ids)
-    if suffix == OUTPUT_SUFFIXES[0]:
-        yield "tumor_id", "mutation_id", "cluster_label", *phi
-        for mutation, label, ccf in zip(a.mutation_ids, a.labels, a.ccf, strict=True):
-            yield tumor, mutation, label, *ccf
-    elif suffix == OUTPUT_SUFFIXES[1]:
+def _rows(tumor, result, suffix):
+    part = result.partition
+    centers = part.centers.copy()
+    centers[1:][part.support[1:] == 0] = np.nan
+    phi = tuple("phi_" + r for r in result.region_ids)
+    if suffix == OUTPUT_SUFFIXES[1]:
         yield "tumor_id", "cluster_label", "cluster_size", *phi
-        counts = np.bincount(a.labels, minlength=len(a.component_labels))
-        for label, size, center in zip(a.component_labels, counts, a.centers, strict=True):
-            yield tumor, label, size, *center
+        for label, size in enumerate(part.counts):
+            yield tumor, label, size, *centers[label]
+        return
+    wide = suffix == OUTPUT_SUFFIXES[0]
+    if wide:
+        yield "tumor_id", "mutation_id", "cluster_label", *phi
     else:
         yield "tumor_id", "mutation_id", "region_id", "phi", "multiplicity_call"
-        for i, mutation in enumerate(a.mutation_ids):
-            for j, region in enumerate(a.region_ids):
-                yield tumor, mutation, region, a.ccf[i, j], a.multiplicities[i, j]
+    for i, mutation in enumerate(result.mutation_ids):
+        label = part.labels[i]
+        ccf = np.where(result.input_excluded[i], np.nan, centers[label])
+        if wide:
+            yield tumor, mutation, label, *ccf
+        else:
+            for j, region in enumerate(result.region_ids):
+                yield tumor, mutation, region, ccf[j], result.fixed_multiplicity[i, j]
 
 
-def _write_table(path, tumor, assignment, suffix):
+def _write_table(path, tumor, result, suffix):
     with path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-        for row in _rows(tumor, assignment, suffix):
+        for row in _rows(tumor, result, suffix):
             writer.writerow(("NA" if isnan(v) else format(v, ".17g")) if isinstance(v, (float, np.floating)) else v
                             for v in row)
 
 
-def write_results(tumor_id, assignment, output_dir):
+def write_results(tumor_id, result, output_dir):
     """Stage three TSVs once, rolling back only our own links on failure."""
     if not isinstance(tumor_id, str):
         raise ValueError("Tumor ID must be a nonempty safe path component")
@@ -97,7 +60,7 @@ def write_results(tumor_id, assignment, output_dir):
     with tempfile.TemporaryDirectory(prefix=".clipp2-publication-", dir=outdir.parent) as tmp:
         staged = Path(tmp)
         for suffix, path in paths.items():
-            _write_table(staged / path.name, tumor_id, assignment, suffix)
+            _write_table(staged / path.name, tumor_id, result, suffix)
         outdir.mkdir(exist_ok=False)
         owner = outdir.lstat()
         try:
