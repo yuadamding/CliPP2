@@ -111,18 +111,15 @@ class TumorData:
         measured = self.measured
         if np.any((measured | self.count_imputed) & ~self.mapping_genuine):
             raise ValueError("Scientific observations require genuine, unambiguous single-state CN mapping")
-        # Preprocessing availability is independent of eligibility and imputation.
-        available = self.count_observed & self.mapping_genuine & (self.total_counts > 0)
         calls = np.full(shape, np.nan)
         raw = np.zeros(shape)
         failed = np.zeros(shape, dtype=bool)
-        for j in np.flatnonzero(available.any(axis=0)):
-            idx = available[:, j], j
+        for j in np.flatnonzero(measured.any(axis=0)):
+            idx = measured[:, j], j
             calls[idx], failed[idx], raw[idx] = _regional_calls(
                 self.alt_counts[idx], self.total_counts[idx], self.major_cn[idx],
                 self.minor_cn[idx], self.purity[0, j])
         object.__setattr__(self, "fixed_multiplicity", readonly_array(calls))
-        failed &= ~self.input_excluded
         object.__setattr__(self, "empirical_cp_failed", readonly_array(failed))
         excluded = failed.any(axis=1)
         object.__setattr__(self, "empirical_cp_excluded", readonly_array(excluded))
@@ -180,3 +177,51 @@ class TumorData:
     @property
     def measured(self):
         return ~self.input_excluded & self.count_observed & (self.total_counts > 0)
+
+
+@dataclass(frozen=True, slots=True)
+class _FitData:
+    """Retained rows in public ID order, shared by geometry and order selection."""
+
+    mutation_ids: tuple[str, ...]
+    region_ids: tuple[str, ...]
+    informative: np.ndarray
+    measured: np.ndarray
+    input_excluded: np.ndarray
+    raw_ccf: np.ndarray
+    fixed_multiplicity: np.ndarray
+    alt: np.ndarray
+    depth: np.ndarray
+    scaling: np.ndarray
+
+
+def prepare_fit(data: TumorData):
+    if not isinstance(data, TumorData):
+        raise TypeError("Expected validated TumorData")
+    mask = data.informative
+    ids, regions = data.mutation_ids, data.region_ids
+    rows = sorted(np.flatnonzero(mask.any(axis=1)), key=ids.__getitem__)
+    cols = sorted(range(len(regions)), key=regions.__getitem__)
+    if not rows:
+        raise ValueError("No informative positive-depth mutation remains after empirical CP filtering")
+    absent = [regions[j] for j in cols if not mask[:, j].any()]
+    if absent:
+        raise ValueError(f"Regions have no informative observations: {absent}")
+
+    ix = np.ix_(rows, cols)
+    aligned = rows == list(range(len(ids))) and cols == list(range(len(regions)))
+
+    def take(array):
+        return array if aligned else array[ix]
+
+    use, measured = take(mask), take(data.measured)
+    calls = take(data.fixed_multiplicity)
+    purity = take(data.purity)
+    denominator = purity*take(data.total_cn) + 2.*(1.-purity)
+    # An informative, non-measured pair is an imputed zero at dose one.
+    dose = np.where(measured, calls, use)
+    arrays = (use, measured, take(data.input_excluded), take(data.raw_ccf), calls,
+              np.where(use, take(data.alt_counts), 0.), np.where(use, take(data.total_counts), 0.),
+              purity*dose / denominator)
+    return _FitData(tuple(ids[i] for i in rows), tuple(regions[j] for j in cols),
+                    *(a if not a.flags.writeable else readonly_array(a) for a in arrays))

@@ -11,7 +11,7 @@ import numpy as np
 from . import _safe_tumor_id
 
 
-OUTPUT_SCHEMA = 20
+OUTPUT_SCHEMA = 21
 OUTPUT_SUFFIXES = ("mutation_clusters.tsv", "cluster_centers.tsv",
                    "mutation_region_multiplicity.tsv")
 
@@ -33,12 +33,13 @@ def _rows(tumor, result, suffix):
         yield "tumor_id", "mutation_id", "region_id", "phi", "multiplicity_call"
     for i, mutation in enumerate(result.mutation_ids):
         label = part.labels[i]
-        ccf = np.where(result.input_excluded[i], np.nan, centers[label])
+        ccf = np.where(result.informative[i], centers[label], np.nan)
         if wide:
             yield tumor, mutation, label, *ccf
         else:
             for j, region in enumerate(result.region_ids):
-                yield tumor, mutation, region, ccf[j], result.fixed_multiplicity[i, j]
+                call = result.fixed_multiplicity[i, j] if result.informative[i, j] else np.nan
+                yield tumor, mutation, region, ccf[j], call
 
 
 def _write_table(path, tumor, result, suffix):

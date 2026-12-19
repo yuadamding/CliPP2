@@ -59,14 +59,20 @@ Each region requires:
 
 Use one nonoverlapping, 1-based inclusive CN state per segment. Cover every
 locus in every region, including missing reads. Major CN must be positive and
-at least minor CN; total CN is their sum. Normal CN is two.
+at least minor CN; total CN is their sum. Normal CN is two. Read controls
+(`count_observed`, `input_excluded`) belong in `snv.txt`; CN controls
+(`normal_cn`, `mapping_genuine`, paired `cn_state_id` and `cn_state_fraction`)
+belong in `cna.txt`.
 
 ### Alternative: `--input-file tumor.tsv[.gz]`
 
 Supply one row per mutation–region pair with `mutation_id`, `sample_id`,
 `alt_count`, `ref_count`, `count_observed` (0/1), `purity`, `segment_id`,
 `cn_state_id`, `cn_state_fraction` (1), `allele_a_cn` (major), `allele_b_cn` (minor).
-Optional REF/ALT alleles must agree across regions; use exact case for control columns.
+Each region–segment must have one consistent state ID and CN pair. Optional
+`tumor_id` must be constant and agree with `##tumor_id`; otherwise the filename
+provides the default. In either format, supplied REF/ALT alleles must agree
+across regions. Use exact case for control columns.
 
 ## Model
 
@@ -74,20 +80,25 @@ At depth D, ALT count A, purity p and total CN C, compute
 `h = A(C − 2 + 2/p)/D`. Multiplicity m is h rounded to nearest (ties to even),
 clamped to [1, major CN]. Drop a mutation if any eligible positive-depth
 measurement has A = 0 or (3C − 2)A > 3mD. Retain mutations with measured support.
-Eligible missing reads (absent locus or `count_observed=0`) contribute zero ALT
-at the retained regional median depth, assuming absence. Observed zero depth
-and `input_excluded=1` do not contribute.
+
+The only missing-read policy is `zero_alt`. Eligible missing reads (absent
+locus in a regional bundle or `count_observed=0`) contribute zero ALT at the
+retained regional median depth, with internal dose one. Unlike measured zeros,
+they do not trigger the CP filter. Observed zero depth and `input_excluded=1`
+do not contribute.
 
 A separate binomial mixture selects only capacity K, including the fixed
 all-ones reference C0. Minimize `−2 log L + (K−1)(R+1) log N` over qualified
 orders up to `min(N, --max-clusters)` (default limit 20), using N retained
-mutations and R regions. This BIC does not score the reported partition.
+mutations and R regions. This local likelihood search does not score the
+reported partition. A single retained mutation returns `insufficient_n`
+unless `--max-clusters 1` explicitly restricts the fit to the reference.
 
 Assign each raw vector (h/m, or zero for imputed reads) to its nearest center
 by unweighted squared distance on informative coordinates. One region uses
-exact dynamic programming; joint fits use multistart masked Lloyd updates,
-not a guaranteed global optimum. Centers are bounded to [0,1]; ties favor C0,
-then descending lexicographic order.
+exact dynamic programming. Joint fits use multistart masked Lloyd updates;
+these are local solutions and can depend on region order. Centers are bounded
+to [0,1]. Ties favor C0, then descending lexicographic center order.
 
 ## Output
 
@@ -101,67 +112,13 @@ then descending lexicographic order.
 
 C0 is always reported and may be empty. Unused free centers are dropped, so
 selected capacity, reported centers and occupied groups can differ. Unsupported
-free coordinates and excluded mutation–region CCFs are `NA`. Imputed reads have
-no multiplicity call; a valid measured call can survive an input exclusion.
+free coordinates are `NA`. Excluded or observed zero-depth pairs have `NA`
+for both estimates. Imputed pairs have a fitted CCF but no multiplicity call.
+`fraction_outside_reference` counts the fraction assigned outside C0, not
+a biological estimate.
 
-**`fraction_outside_reference` is not biological sMF.** It counts retained
-mutations outside C0. In one region all raw CCFs ≥1 go to C0, so the fraction
-can underestimate a genuinely high subclonal fraction.
-
-### Optional single-region sMF bound
-
-Use measured counts separately from clustering. Example **only** if purity is
-independently known to be at least 0.60, the caller selects exactly ALT ≥5
-before CliPP2 filtering, and independent binomial sampling is justified:
-
-```python
-from CliPP2 import load_tumor_txt
-from CliPP2.smf import SMFDesign, assess_smf
-
-design = SMFDesign(purity_lower=.60, min_alt=5, independent_binomial=True)
-evidence = assess_smf(load_tumor_txt("tumor/"), design)
-```
-
-The ALT minimum applies to all retained measurements, regardless of CN.
-Only measured CN 1/1 loci at depth ≤2,048 with at least two possible ALT
-counts after selection and CP filtering contribute evidence. All retained
-mutations count in the denominator. With the default per-tumor error budget
-of 0.05, `high_supported` requires a one-sided lower bound strictly above
-95%. Allocate any purity-bound error within this budget via `nuisance_alpha`.
-`indeterminate` does not mean low. Without a justified design, omit it:
-`not_assessed` returns no bound. This API neither assigns labels nor writes files.
-
-For research only, `CliPP2.smf.assess_smf_research(data, design)` adds a
-jointly calibrated third depth curve. It preserves the default decision
-unless `allow_new_high=True` is explicitly chosen before analysis. Expansion
-can add false highs. Neither method accounts for unmodeled selection or read bias.
-
-An independent research option, `CliPP2.smf.assess_smf_near(data, design)`,
-tests for a narrow near-clonal population. It can raise an indeterminate bound
-only to the first count above 95%. Its additional error budget is 0.00001,
-including purity uncertainty. Prespecify one method; do not combine results.
-
-For measured diploid depths entirely within 50–150×, the separate research
-option `CliPP2.smf.assess_smf_shallow_limited(data, design)` can tighten an
-indeterminate lower bound on a 1% grid, capped at 95%. It preserves every
-default decision. It does not estimate individual mutation labels.
-
-### Migration to 1.1.0 (diagnostic schema 20)
-
-Version numbering reset from 2.0.0 to 1.1.0. Install this checkout explicitly
-with `python -m pip install .`, preferably in a fresh environment.
-Python progress callbacks emit provisional `bic_order` scores, then a
-`bic_final` event with the post-recovery BIC curve and selection status.
-
-| Earlier interface | Now |
-| --- | --- |
-| Posterior/MAP sMF, profiles and selective calls | Geometric counts and fraction only; do not pool endpoints |
-| `--clonality`, `--clonality-tsv`, `--smf-profile`, `--clonal-evidence`, `--gain-research` | Removed, including corresponding Python settings, evidence arguments and `ClonalityResult` |
-| `--missing-counts` / `missing_counts` | Removed; zero ALT is the only imputation policy |
-| Multiple assignment objects | `FitResult.partition` for geometry, `FitResult.order` for BIC |
-
-Use [5467a83](https://github.com/yuadamding/CliPP2/commit/5467a830199a9e628bb98bf257fdc8ade5f474f1)
-to reproduce legacy outputs.
+Version 1.1.1 uses diagnostic schema 21. For the retired independent sMF
+research APIs, see [a21ee9c](https://github.com/yuadamding/CliPP2/commit/a21ee9cf52bac49e5dc409e7ca84db901be70b10).
 
 ## Contact
 

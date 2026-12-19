@@ -5,31 +5,36 @@ import numpy as np
 import pytest
 from scipy.stats import binom
 
-from CliPP2.io.data import TumorData
-from CliPP2.kernel import clonal_search as order
+from CliPP2.io.data import TumorData, prepare_fit
+from CliPP2.kernel import clonal_mixture, clonal_search as order
 from CliPP2.kernel.clonal_mixture import ClonalModel, MixtureConvergenceError, weight_profile
 from CliPP2.kernel.distance_set import dts_path
 
 
-def _model(alt, endpoint=False, *, depth=100):
+def _data(alt, endpoint=False, *, depth=100):
     counts = np.asarray(alt).reshape(len(alt), -1)
     ids = tuple(f"m{i:03}" for i in range(len(alt)))
     regions = tuple(f"r{i}" for i in range(counts.shape[1]))
     ones = np.ones(counts.shape)
     data = TumorData("test", ids, regions, counts, depth*ones, ones if endpoint else .6*ones,
                      ones, 0*ones if endpoint else ones)
-    return ClonalModel(data, device="cpu")
+    return prepare_fit(data)
 
 
-def _select(model, cap=2):
-    path = dts_path(model.raw_ccf, model.observed, cap)
-    return order.select_order(model, cap, path.free_seed)
+def _model(*args, **kwargs):
+    return ClonalModel(_data(*args, **kwargs), device="cpu")
+
+
+def _select(data, cap=2, progress=None):
+    path = dts_path(data.raw_ccf, data.informative, cap)
+    return order.select_order(ClonalModel(data), cap, path.free_seed, progress)
 
 
 def test_joint_bic_every_candidate_and_strict_tie():
     alt = [(30, 30)]*3 + [(30, 9)]*5 + [(10, 30)]*4
-    model = _model(alt)
-    rows = order._search(model, 3, dts_path(model.raw_ccf, model.observed, 3).free_seed)
+    data = _data(alt)
+    model = ClonalModel(data)
+    rows = order._search(model, 3, dts_path(data.raw_ccf, data.informative, 3).free_seed)
     for k, row in enumerate(rows, 1):
         fit = row.best
         centers = np.vstack((np.ones(2), fit.free_centers))
@@ -50,19 +55,30 @@ def test_joint_bic_every_candidate_and_strict_tie():
 
 
 def test_endpoints_and_missing_order():
-    model = _model([100, 99, 10, 10, 10], endpoint=True)
+    data = _data([100, 99, 10, 10, 10], endpoint=True)
+    model = ClonalModel(data)
     assert model.log_clonal[0] == 0
     assert np.isneginf(model.log_clonal[1:]).all()
-    result = _select(model)
+    result = _select(data)
     assert result.k == 2
     failed, selected = result.rows
     assert failed["reason"] and not failed["qualified"] and failed["bic"] is None
     assert selected["qualified"]
     with pytest.raises(TypeError):
         selected["bic"] = 0
+    assert _select(_data([99, 10, 10], endpoint=True)).k == 2
+
+
+def test_impossible_reference_still_pays_weight_floor():
+    data = _data([50]*3, endpoint=True)
     with pytest.raises(order.SelectionUnresolved) as exc:
-        _select(_model([99, 10, 10], endpoint=True))
+        _select(data, 1)
     assert exc.value.summary["selection_status"] == "unresolved_no_fit"
+    result = _select(data)
+    assert result.k == 2 and not result.rows[0]["qualified"]
+    assert result.rows[1]["bic"] == pytest.approx(19.815274, abs=1e-6, rel=0)
+    part = dts_path(data.raw_ccf, data.informative, 2).partition(result.k)
+    assert part.sse == 0. and list(part.counts) == [0, 3]
 
 
 def test_weight_floor_and_finite_support_matching():
@@ -72,6 +88,9 @@ def test_weight_floor_and_finite_support_matching():
     assert order._supported([[0., bad], [bad, 0.], [0., 0.]])
     assert not order._supported([[0., 0.], [bad, bad]])
     assert not order._supported([[0., 0., bad], [bad, bad, 0.], [bad, bad, 0.]])
+    assert order._supported([[bad, 0.], [bad, 0.]])
+    assert not order._supported([[bad, 0., bad]]*3)
+    assert not order._supported([[bad, 0., 0., bad]] + [[bad, bad, bad, 0.]]*3)
 
 
 @pytest.mark.parametrize("alt,cap,status", [
@@ -80,7 +99,7 @@ def test_weight_floor_and_finite_support_matching():
     ([30]*8 + [20], 2, "k1_compared"),
 ])
 def test_one_component_status(alt, cap, status):
-    result = _select(_model(alt), cap)
+    result = _select(_data(alt), cap)
     assert (result.k, result.status) == (1, status)
 
 
@@ -90,9 +109,10 @@ def test_one_component_status(alt, cap, status):
     (list(range(97, 104))*2, 82.213223),
 ])
 def test_exact_scalar_certificate(depth, bic):
-    model = _model([26]*7 + [35]*7, depth=np.array(depth)[:, None])
+    data = _data([26]*7 + [35]*7, depth=np.array(depth)[:, None])
+    model = ClonalModel(data)
     assert order._saturated_bound(model) > np.log(model.n)
-    result = _select(model)
+    result = _select(data)
     assert (result.k, result.status) == (1, "k1_certified")
     assert not result.rows[1]["qualified"]
     assert result.rows[0]["bic"] == pytest.approx(bic, abs=1e-6, rel=0)
@@ -112,14 +132,47 @@ def test_certificate_requires_identical_slopes():
         ones = np.ones((2, 1))
         data = TumorData("test", ("a", "b"), ("r",), 2*ones, 4*ones, ones,
                          np.array(minor)[:, None], ones)
-        assert order._bernstein_certificate(ClonalModel(data)) is expected
+        assert order._bernstein_certificate(ClonalModel(prepare_fit(data))) is expected
+
+
+@pytest.mark.parametrize("step", [1, -1])
+def test_neutral_region_certificate(step):
+    alt = np.array([[26, 30]]*13 + [[35, 30]]*13)[:, ::step]
+    data = _data(alt)
+    result = _select(data)
+    assert (result.k, result.status) == (1, "k1_certified")
+    assert result.rows[0]["bic"] == pytest.approx(279.329817, abs=1e-6, rel=0)
+    part = dts_path(data.raw_ccf, data.informative, 2).partition(result.k)
+    assert part.sse == pytest.approx(533/900)
+
+
+def test_neutral_region_requires_exact_endpoint():
+    # Floating 0.1 is strictly above 10/100 even though 0.1 * 100 rounds to 10.
+    ones = np.ones((2, 2))
+    data = TumorData("test", ("a", "b"), ("x", "y"), np.array([[26, 10], [35, 10]]),
+                     100*ones, ones*[.6, .2], ones, ones)
+    assert not order._bernstein_certificate(ClonalModel(prepare_fit(data)))
+
+
+@pytest.mark.parametrize("step", [1, -1])
+def test_lower_order_retry(step):
+    alt = np.array([[9, 17], [13, 18], [9, 19], [8, 55], [20, 12], [3, 11]])
+    depth = np.array([[30, 40], [60, 180], [50, 180], [40, 300], [100, 40], [45, 40]])
+    data = _data(alt[:, ::step], depth=depth[:, ::step])
+    events = []
+    result = _select(data, 6, events.append)
+    assert result.k == events[-1]["selected_k"] == 3
+    assert events[-1]["bic_curve"][2]["bic"] <= 84.762628
+    part = dts_path(data.raw_ccf, data.informative, 6).partition(result.k)
+    # Reversing the axes swaps the lexicographic free labels, not the groups.
+    assert part.labels.tolist() == ([0, 1, 1, 1, 2, 2] if step == 1 else [0, 2, 2, 2, 1, 1])
 
 
 def test_weighted_likelihood_start():
     # With just the unweighted pilots and geometric start, K4 wins at BIC 82.282916.
     alt = [[12, 114], [49, 131], [3, 61], [41, 124], [82, 13]]
     depth = np.array([[60, 600], [300, 600], [60, 300], [150, 600], [600, 60]])
-    result = _select(_model(alt, depth=depth), 5)
+    result = _select(_data(alt, depth=depth), 5)
     assert result.k == 3
     assert result.rows[2]["bic"] == pytest.approx(79.097585721, abs=1e-6)
 
@@ -128,7 +181,7 @@ def test_deviance_start_unequal_depths():
     # At cap 3, without the qualified K2 + worst-row seed, K2 wins at 82.231221.
     alt = [[7, 12], [56, 2], [154, 98], [76, 49], [102, 8]]
     depth = np.array([[40, 150], [300, 80], [600, 300], [300, 150], [600, 40]])
-    result = _select(_model(alt, depth=depth), 3)
+    result = _select(_data(alt, depth=depth), 3)
     assert result.k == 3
     assert result.rows[2]["bic"] == pytest.approx(80.239224291, abs=1e-6)
 
@@ -140,7 +193,7 @@ def test_deviance_start_imputed_reads():
     ones = np.ones_like(a)
     data = TumorData("test", tuple(f"m{i:03}" for i in range(len(a))), ("r0", "r1"),
                      a, 100*(a > 0), .6*ones, ones, ones, count_observed=a > 0)
-    result = _select(ClonalModel(data), 4)
+    result = _select(prepare_fit(data), 4)
     assert result.k == 4
     assert result.rows[3]["bic"] == pytest.approx(213.172113363, abs=1e-6)
 
@@ -224,7 +277,43 @@ def test_imputed_endpoint_start():
     ones = np.ones_like(counts)
     data = TumorData("case", tuple(map(str, range(len(a)))), ("r0", "r1"), counts,
                      100*(counts > 0), .6*ones, ones, ones, count_observed=counts > 0)
-    order = _select(ClonalModel(data), 3)
+    order = _select(prepare_fit(data), 3)
     assert order.k == 3
     np.testing.assert_allclose([row["bic"] for row in order.rows],
                                [1093.5209751603, 369.5742504462, 323.2394738263], atol=1e-6, rtol=0)
+
+
+def test_endpoint_seed_omits_uninformative_rows(monkeypatch):
+    counts = np.array([[0, 30], [30, 9], [0, 6], [20, 10]])
+    ones = np.ones_like(counts)
+    observed = np.ones_like(counts, dtype=bool)
+    observed[0, 0] = False  # imputed endpoint; (2, 0) is measured zero depth
+    data = TumorData("case", tuple("abcd"), ("a", "b"), counts, 100*(counts > 0),
+                     .6*ones, ones, ones, count_observed=observed)
+    model = ClonalModel(prepare_fit(data))
+    starts = []
+
+    def capture(model, table, free, weights):
+        if len(free) == 2:
+            starts.append(free[free[:, 0].argsort()])
+
+    monkeypatch.setattr(order, "_attempt", capture)
+    monkeypatch.setattr(order, "_GRID", ())
+    order._search(model, 3, lambda k: None)
+    assert any(np.allclose(start, [[0, 1], [25/30, 9.5/30]]) for start in starts)
+
+
+@pytest.mark.parametrize("endpoint", [0., 1.])
+def test_endpoint_gradient_against_binomial_identity(endpoint):
+    # dP_n(a)/dp = n [P_{n-1}(a-1) - P_{n-1}(a)], including at p=0,1.
+    model = _model([1, 9, 10], endpoint=True, depth=10)
+    assert np.all(model.scaling == 1.)
+    weights = np.array([.4, .3, .3])
+    free = np.array([[.5], [endpoint]])
+    state = clonal_mixture._evaluate(model, free, weights, optimize=False, floor=1/3, observe=None)
+    a = model.alt[:, 0]
+    masses = binom.pmf(a[:, None], 10, [1., .5, endpoint]) @ weights
+    slope = 10 * (binom.pmf(a-1, 9, endpoint) - binom.pmf(a, 9, endpoint))
+    assert state.log_likelihood == pytest.approx(np.log(masses).sum())
+    gradient, _ = clonal_mixture.center_gradient(model, state)
+    assert gradient[1, 0] == pytest.approx(weights[2] * (slope / masses).sum())

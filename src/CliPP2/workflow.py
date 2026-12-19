@@ -3,7 +3,6 @@
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
-import hashlib
 import json
 from pathlib import Path
 
@@ -14,21 +13,11 @@ from threadpoolctl import threadpool_limits
 from . import __version__
 from .config import FitConfig
 from .io.clonal_reporting import OUTPUT_SCHEMA, write_results
-from .io.data import freeze_record
+from .io.data import freeze_record, prepare_fit
 from .io.tumor_txt import load_tumor_txt
 from .kernel.clonal_mixture import ClonalModel
-from .kernel.clonal_search import Order, select_order
+from .kernel.clonal_search import Order, ensure_selectable, select_order
 from .kernel.distance_set import Partition, ProjectionError, dts_path, validate_projection
-
-
-def _package_sha256():
-    package = Path(__file__).parent
-    source = hashlib.sha256()
-    for path in sorted(package.rglob("*")):
-        if path.suffix in (".py", ".cu") and path.is_file():
-            source.update(str(path.relative_to(package)).encode() + b"\0")
-            source.update(hashlib.sha256(path.read_bytes()).digest())
-    return source.hexdigest()
 
 
 def _json_value(value):
@@ -52,6 +41,7 @@ class FitResult:
     region_ids: tuple
     fixed_multiplicity: np.ndarray
     input_excluded: np.ndarray
+    informative: np.ndarray
     order: Order
     partition: Partition
     diagnostics: Mapping
@@ -67,27 +57,27 @@ class FitResult:
 
     def diagnostics_json(self):
         return json.dumps(dict(
-            schema=OUTPUT_SCHEMA, version=__version__, package_sha256=_package_sha256(),
+            schema=OUTPUT_SCHEMA, version=__version__,
             config=asdict(self.config), tumor_id=self.tumor_id, input_mutations=self.input_mutations,
             region_ids=self.region_ids, bic_curve=self.order.rows,
-            working_centers=self.partition.centers, **self.summary, **self.diagnostics),
+            **self.summary, **self.diagnostics),
             default=_json_value, allow_nan=False)
 
 
-def _disconnected_regions(model, part):
+def _disconnected_regions(x, part):
     """Report unlinked measured regions within each public free cluster."""
     disconnected = {}
-    if model.r < 2:
+    if len(x.region_ids) < 2:
         return disconnected
     for label in range(1, len(part.centers)):
-        group = model.measured[part.labels == label]
+        group = x.measured[part.labels == label]
         regions = np.flatnonzero(group.any(axis=0))
         group = group[:, regions]
         if len(regions) < 2 or group.all(axis=1).any():
             continue
         count, membership = connected_components(group.T @ group, directed=False)
         if count > 1:
-            disconnected[label] = tuple(tuple(model.region_ids[r] for r in regions[membership == i])
+            disconnected[label] = tuple(tuple(x.region_ids[r] for r in regions[membership == i])
                                         for i in range(count))
     return disconnected
 
@@ -102,26 +92,28 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Output already exists; choose a new directory: {output}")
     data = load_tumor_txt(input_path)
+    x = prepare_fit(data)
     limits = nullcontext() if config.cpu_threads is None else threadpool_limits(config.cpu_threads, user_api="blas")
-    with limits, ClonalModel(data, device=config.device) as model:
-        cap = min(model.n, config.max_clusters)
-        geometry = dts_path(model.raw_ccf, model.observed, cap)
-        order = select_order(model, cap, geometry.free_seed, progress_callback)
+    with limits:
+        cap = ensure_selectable(len(x.mutation_ids), config.max_clusters, progress_callback)
+        geometry = dts_path(x.raw_ccf, x.informative, cap)
+        with ClonalModel(x, device=config.device) as model:
+            order = select_order(model, cap, geometry.free_seed, progress_callback)
         try:
             part = geometry.partition(order.k)
-            validate_projection(model.raw_ccf, model.observed, part)
+            validate_projection(x.raw_ccf, x.informative, part)
         except ProjectionError as error:
             error.summary = dict(selection_status=order.status, selected_k=order.k, bic_curve=order.rows,
                                  projection_status="failed", reason=str(error))
             raise
         measured = np.zeros_like(part.support)
-        np.add.at(measured, part.labels, model.measured)
+        np.add.at(measured, part.labels, x.measured)
         diagnostics = freeze_record(dict(
             reads=data.read_count_report, measured_support=measured, imputed_support=part.support - measured,
-            disconnected_regions=_disconnected_regions(model, part),
+            disconnected_regions=_disconnected_regions(x, part),
             projections=geometry.diagnostics, projection_failures=geometry.failures))
-        result = FitResult(data.tumor_id, config, len(data.mutation_ids), model.mutation_ids,
-                           model.region_ids, model.fixed_multiplicity, model.input_excluded,
+        result = FitResult(data.tumor_id, config, len(data.mutation_ids), x.mutation_ids,
+                           x.region_ids, x.fixed_multiplicity, x.input_excluded, x.informative,
                            order, part, diagnostics)
     write_results(result.tumor_id, result, output)
     return result

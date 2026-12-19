@@ -9,7 +9,7 @@ from scipy.optimize import brentq, minimize
 from scipy.special import gammaln, logsumexp, xlog1py, xlogy
 
 from ..config import DEFAULT_DEVICE, validate_device
-from ..io.data import TumorData, readonly_array
+from ..io.data import _FitData, readonly_array
 from .scoring import WeightConvergenceError, fit_mixture_weights
 
 _CCF_EPS = 4. * np.finfo(float).eps
@@ -105,37 +105,12 @@ def _fixed_multiplicity_coordinate(alt_mass, slopes, ref_mass):
 class ClonalModel:
     """Prepare shared fixed-dose likelihood slopes, clonal emissions and CCF pilots."""
 
-    def __init__(self, data, *, device=DEFAULT_DEVICE):
-        if not isinstance(data, TumorData):
-            raise TypeError("ClonalModel requires validated TumorData")
+    def __init__(self, data: _FitData, *, device=DEFAULT_DEVICE):
         validate_device(device)
-        mask = data.informative
-        ids, regions = data.mutation_ids, data.region_ids
-        rows = sorted(np.flatnonzero(mask.any(axis=1)), key=ids.__getitem__)
-        cols = sorted(range(len(regions)), key=regions.__getitem__)
-        if not rows:
-            raise ValueError("No informative positive-depth mutation remains after empirical CP filtering")
-        ix = np.ix_(rows, cols)
-        self.mutation_ids = tuple(ids[i] for i in rows)
-        self.region_ids = tuple(regions[j] for j in cols)
-        self.observed = readonly_array(mask[ix])
-        self.measured = readonly_array(data.measured[ix])
-        self.input_excluded = readonly_array(data.input_excluded[ix])
-        self.raw_ccf = readonly_array(data.raw_ccf[ix])
+        self.observed = data.informative
         self.n, self.r = self.observed.shape
-        if not self.observed.any(axis=0).all():
-            absent = [r for j, r in enumerate(self.region_ids) if not self.observed[:, j].any()]
-            raise ValueError(f"Regions have no informative observations: {absent}")
-        self.alt = readonly_array(np.where(self.observed, data.alt_counts[ix], 0.))
-        self.depth = readonly_array(np.where(self.observed, data.total_counts[ix], 0.))
+        self.alt, self.depth, self.scaling = data.alt, data.depth, data.scaling
         self.ref = readonly_array(self.depth - self.alt)
-        self.fixed_multiplicity = readonly_array(data.fixed_multiplicity[ix])
-        purity = data.purity[ix]
-        denominator = purity*data.total_cn[ix] + 2.*(1.-purity)
-        # Imputed zero ALT is fitting evidence at internal dose one, never a
-        # public multiplicity call. All other uninformative entries are inert.
-        dose = np.where(self.measured, self.fixed_multiplicity, data.count_imputed[ix])
-        self.scaling = readonly_array(purity*dose / denominator)
         self._device = device
         self._cuda_emissions = None
         self.constants = readonly_array(
@@ -154,7 +129,7 @@ class ClonalModel:
             self.pooled_pilots = readonly_array(self.center_mle(np.ones(self.n), np.full(self.r, .5)))
             # Public arrays stay ID-sorted. Break initialization ties by the
             # data, using that stable ID order only for identical evidence.
-            keys = np.column_stack((self.pilots, self.observed, self.measured,
+            keys = np.column_stack((self.pilots, self.observed, data.measured,
                                     self.alt, self.depth, self.scaling))
             self.seed_order = readonly_array(np.lexsort(keys.T[::-1]))
         except BaseException:

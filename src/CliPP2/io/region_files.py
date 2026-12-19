@@ -6,7 +6,7 @@ from operator import itemgetter
 from pathlib import Path
 
 from . import TumorTxtError, _identifier, _safe_tumor_id
-from .tumor_txt import (_check_alleles, _check_normal_cn, _check_single_state, _flag,
+from .tumor_txt import (_CN_FIELDS, _READ_FIELDS, _check_alleles, _check_normal_cn, _check_single_state, _flag,
                         _purity, _read_counts, _read_text_table)
 
 _FILES = ("snv.txt", "cna.txt", "purity.txt")
@@ -51,7 +51,8 @@ def _read_region(path, alleles):
         raise TumorTxtError(f"{path}/purity.txt must contain exactly one number.")
     purity = _purity(tokens[0], path)
 
-    _, _, rows = _read_text_table(path / "snv.txt", columns=_SNV_COLUMNS, canonical=False)
+    _, _, rows = _read_text_table(path / "snv.txt", columns=_SNV_COLUMNS, canonical=False,
+                                  forbidden=_CN_FIELDS)
     observations = {}
     for row in rows:
         locus = (_identifier(row["chromosome_index"], name=f"{path} chromosome_index"),
@@ -61,7 +62,8 @@ def _read_region(path, alleles):
         _check_alleles(row, alleles, f"{locus[0]}:{locus[1]}", path)
         observations[locus] = _read_counts(row, path, _integer)
 
-    _, columns, rows = _read_text_table(path / "cna.txt", columns=_CNA_COLUMNS, canonical=False, allow_empty=True)
+    _, columns, rows = _read_text_table(path / "cna.txt", columns=_CNA_COLUMNS, canonical=False,
+                                        allow_empty=True, forbidden=_READ_FIELDS)
     state_columns = {"cn_state_id", "cn_state_fraction"}
     explicit = state_columns.issubset(columns)
     if not explicit and state_columns.intersection(columns):
@@ -73,14 +75,14 @@ def _read_region(path, alleles):
                       for name in ("start_position", "end_position"))
         major, minor, total = (_integer(row[name], name=f"{path} {name}") for name in ("major_cn", "minor_cn", "total_cn"))
         _check_normal_cn(row, path)
-        if start > end or major < minor or total != major + minor:
+        if start > end or not 1 <= major < 2**63 or major < minor or total != major + minor:
             raise TumorTxtError(f"{path}: invalid CNA interval {chrom}:{start}-{end}; require "
-                                "start <= end, major_cn >= minor_cn and total_cn = major_cn + minor_cn.")
+                                "start <= end, positive major_cn >= minor_cn and total_cn = major_cn + minor_cn.")
         segment = f"{chrom}:{start}-{end}"
         if explicit:
             _check_single_state(row, f"{path}: {segment}")
         genuine = _flag(row, "mapping_genuine", "_mapping_genuine")
-        intervals.setdefault(chrom, []).append((start, end, segment, major, minor, genuine))
+        intervals.setdefault(chrom, []).append((start, end, segment, (row.get("cn_state_id"), major, minor), genuine))
 
     for chrom, segments in intervals.items():
         segments.sort()
@@ -104,8 +106,8 @@ def read_region_directory(path: Path):
                 if idx < 0 or position > segments[idx][1]:
                     raise TumorTxtError(f"{path}: input_missing CN segment for mutation {chrom}:{position} "
                                         f"in sample {sample!r}; supply an inclusive covering CNA interval.")
-                _, _, segment, major, minor, genuine = segments[idx]
+                _, _, segment, state, genuine = segments[idx]
                 counts = observations.pop((chrom, position), (0, 0, False, False))
-                yield f"{chrom}:{position}", sample, purity, segment, (major, minor), counts, genuine
+                yield f"{chrom}:{position}", sample, purity, segment, state, counts, genuine
 
     return _safe_tumor_id(path.name), rows()

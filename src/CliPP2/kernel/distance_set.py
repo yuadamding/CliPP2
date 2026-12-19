@@ -84,7 +84,7 @@ def _project(y, mask, centers):
             z[better] = j
             loss[better] = cost[better]
     try:
-        sse = fsum(loss)  # Reordering rows for seeding must not perturb replay.
+        sse = fsum(memoryview(loss))  # Reordering rows for seeding must not perturb replay.
     except OverflowError as exc:
         raise ProjectionError("Nonfinite squared distance") from exc
     if not np.isfinite(sse):
@@ -93,8 +93,9 @@ def _project(y, mask, centers):
     keep = np.zeros(len(c), dtype=bool)
     keep[0] = keep[z] = True
     c, z = c[keep], keep.cumsum()[z] - 1
-    support = np.zeros(c.shape, dtype=np.intp)
-    np.add.at(support, z, mask)
+    support = np.empty(c.shape, dtype=np.intp)
+    for r in range(c.shape[1]):
+        support[:, r] = np.bincount(z[mask[:, r]], minlength=len(c))
     return Partition(z, c, support, sse)
 
 
@@ -115,7 +116,7 @@ def _means(y, part):
     groups = np.split(rows, part.counts.cumsum()[:-1])
     for j, group in enumerate(groups[1:], 1):
         for r in np.flatnonzero(part.support[j]):
-            means[j, r] = fsum(group[:, r]) / part.support[j, r]
+            means[j, r] = fsum(memoryview(group[:, r])) / part.support[j, r]
     return np.minimum(means, 1.)
 
 
@@ -216,14 +217,18 @@ def _seed(y, mask, candidates, k, rng, *, reducible=False):
                 break
         seeds.append(candidates[i])
         seen.add(tuple(candidates[i]))
-        np.minimum(cost, distance(candidates[i]), out=cost)
+        if len(seeds) < k:
+            np.minimum(cost, distance(candidates[i]), out=cost)
     return np.stack(seeds)
 
 
 def _lloyd(y, mask, centers):
     part = _project(y, mask, centers)
     for _ in range(_SWEEPS):
-        updated = _project(y, mask, _means(y, part))
+        means = _means(y, part)
+        if np.array_equal(means, part.centers):
+            return part
+        updated = _project(y, mask, means)
         if updated.sse > part.sse + 64*np.finfo(float).eps*(1.+part.sse):
             raise ProjectionError("Increasing Lloyd objective")
         if np.array_equal(updated.centers, part.centers):
@@ -320,14 +325,3 @@ def dts_path(y, mask, capacity):
                     occupied_k=int(np.count_nonzero(best.counts)))
         previous = best
     return path
-
-
-def scalar_path(y, capacity):
-    values = np.asarray(y, float)
-    if values.ndim != 1:
-        raise ValueError("Expected a scalar CCF vector")
-    return dts_path(values[:, None], np.ones((len(values), 1), bool), capacity)
-
-
-def joint_fit(y, mask, k):
-    return dts_path(y, mask, k).partition(k)

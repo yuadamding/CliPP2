@@ -16,7 +16,7 @@ def build_parser():
         description="BIC selects capacity. Project uncapped CCFs onto bounded centers including C0=1.",
         epilog="A failed empirical CP test (including measured ALT=0 at positive depth) removes "
                "the entire mutation. Eligible missing reads use ALT=0 at regional median depth. "
-               "C0 may be empty. The fraction outside C0 is not biological sMF. "
+               "C0 may be empty. A singleton requires explicit --max-clusters 1. "
                "Unresolved fits exit with code 3 without publishing tables.")
     inputs = fit.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--input-dir", type=Path, help="One tumor with one or more regional inputs.")
@@ -60,5 +60,4 @@ def main(argv=None):
         print(f"{result.tumor_id}: {s['retained_mutations']}/{result.input_mutations} SNVs; "
               f"K={s['selected_k']} ({s['selection_status']}); {s['center_rows']} centers, "
               f"{s['occupied_k']} occupied; SSE={s['dts_sse']:.8g}.")
-        print(f"Fraction outside C0: {s['fraction_outside_reference']:.8g}. Biological sMF not inferred.")
     return 0

@@ -2,6 +2,7 @@
 import csv
 import gzip
 import json
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -80,12 +81,14 @@ def test_example_formats(tmp_path):
         out = tmp_path / str(index)
         result = run_workflow(source, out)
         doc = json.loads(result.diagnostics_json())
-        assert doc["schema"] == 20 and doc["selected_k"] == 4 and doc["hard_counts"] == [1, 2, 1, 2]
+        assert doc["schema"] == 21 and doc["selected_k"] == 4 and doc["hard_counts"] == [1, 2, 1, 2]
+        assert result.partition.labels.tolist() == [3, 3, 2, 1, 1, 0]
+        np.testing.assert_allclose(result.partition.centers, [[1, 1], [.88, .75], [4/15, 0], [13/60, .325]])
         assert doc["reads"]["imputed_pairs"] == 1 and doc["imputed_support"][2] == [0, 1]
         assert doc["dts_sse"] == pytest.approx(.03405)
         assert doc["fraction_outside_reference"] == 5/6
         assert doc["bic_curve"][3]["bic"] == pytest.approx(80.0199297013, abs=1e-8)
-        assert not any("smf" in name for name in doc)
+        assert not {"working_centers", "package_sha256"} & doc.keys()
         outputs.append({p.name: p.read_bytes() for p in out.iterdir()})
         assert set(outputs[-1]) == {"tumor_" + suffix for suffix in writer.OUTPUT_SUFFIXES}
     assert outputs[0] == outputs[1] == outputs[2]
@@ -128,7 +131,8 @@ def test_masks_and_support(tmp_path, monkeypatch):
     assert result.mutation_ids == ("m0", "m1", "m2", "m4")
     assert result.diagnostics["disconnected_regions"][1] == (("r0",), ("r1",))
     long = (out / "mask_mutation_region_multiplicity.tsv").read_text().splitlines()
-    assert "mask\tm0\tr1\tNA\t1" in long
+    assert "mask\tm0\tr1\tNA\tNA" in long
+    assert "mask\tm1\tr0\tNA\tNA" in long
     assert any(line.startswith("mask\tm2\tr1\t") and line.endswith("\tNA") for line in long)
     # Without m2 the free center has no support in r0, even with measured depth zero.
     src = _write(tmp_path / "partial.tsv", [r for r in rows if r[0] != "m2"])
@@ -170,13 +174,13 @@ def test_publication_rollback(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == [out]
 
 
-@pytest.mark.parametrize("operation,error", [("select_order", SelectionUnresolved("unresolved_k1", "test")),
-                                             ("validate_projection", ProjectionError("test"))])
+@pytest.mark.parametrize("operation,error", [("CliPP2.workflow.select_order", SelectionUnresolved("unresolved_k1", "test")),
+                                             ("CliPP2.workflow.validate_projection", ProjectionError("test"))])
 def test_unresolved(tmp_path, monkeypatch, capsys, operation, error):
     def fail(*args):
         raise error
 
-    monkeypatch.setattr("CliPP2.workflow." + operation, fail)
+    monkeypatch.setattr(operation, fail)
     args = ["fit", "--input-dir", str(EXAMPLE), "--output-dir", str(tmp_path / "out"), "--diagnostics-json"]
     assert cli.main(args) == 3
     assert json.loads(capsys.readouterr().out)["reason"] == "test"
@@ -191,3 +195,87 @@ def test_missing_cn(tmp_path):
     (tmp_path / "cna.txt").write_text(header + "\n")
     with pytest.raises(ValueError, match="missing CN"):
         load_tumor_txt(tmp_path)
+
+
+def test_canonical_identity_and_state(tmp_path):
+    src = tmp_path / "unrelated.tsv"
+    header = "\t".join((*SCHEMA_COLUMNS, "tumor_id", "extra"))
+    row = "a\tr\t15\t85\t1\t0.6\ts\t1\t1\t1\t1\ttest\tmetadata"
+
+    def write(second, meta=""):
+        src.write_text(f"{meta}{header}\n{row}\n{second}\n")
+        return load_tumor_txt(src)
+
+    other = "b" + row[1:]
+    assert write(other).tumor_id == "test"
+    assert write(other, "##tumor_id=test\n").tumor_id == "test"
+    with pytest.raises(ValueError, match="tumor_id"):
+        write(other.replace("test", "different"))
+    with pytest.raises(ValueError, match="tumor_id"):
+        write(other, "##tumor_id=different\n")
+    with pytest.raises(ValueError, match="safe"):
+        write(other.replace("test", "../test"))
+    with pytest.raises(ValueError, match="CN state"):
+        write(other.replace("\ts\t1", "\ts\t2"))
+
+
+@pytest.mark.parametrize("file,field", [
+    ("snv", "normal_cn"), ("snv", "mapping_genuine"), ("snv", "cn_state_fraction"),
+    ("cna", "count_observed"), ("cna", "input_excluded"),
+])
+def test_misplaced_controls(tmp_path, file, field):
+    region = shutil.copytree(EXAMPLE / "region1", tmp_path / "r")
+    path = region / (file + ".txt")
+    header, *rows = path.read_text().splitlines()
+    path.write_text(header + "\t" + field + "\n" + "".join(row + "\t1\n" for row in rows))
+    with pytest.raises(ValueError, match="misplaced"):
+        load_tumor_txt(region)
+
+
+def test_invalid_unused_interval(tmp_path):
+    region = shutil.copytree(EXAMPLE / "region1", tmp_path / "r")
+    with (region / "cna.txt").open("a") as out:
+        out.write("2\t1\t500\t0\t0\t0\t2\n")
+    with pytest.raises(ValueError, match="positive major_cn"):
+        load_tumor_txt(region)
+
+
+def test_singleton_requires_explicit_restriction(tmp_path, capsys):
+    src = _fixture(tmp_path, [(6,)])
+    events = []
+    out = tmp_path / "out"
+    with pytest.raises(SelectionUnresolved, match="at least two"):
+        run_workflow(src, out, FitConfig(device="cuda"), progress_callback=events.append)
+    assert events == [dict(operation="bic_final", provisional=False, selection_status="insufficient_n",
+                           selected_k=None, bic_curve=())]
+    args = ["fit", "--input-file", str(src), "--output-dir", str(out), "--diagnostics-json"]
+    assert cli.main(args) == 3 and not out.exists()
+    assert json.loads(capsys.readouterr().out)["selection_status"] == "insufficient_n"
+    assert cli.main([*args, "--max-clusters", "1"]) == 0
+    assert json.loads(capsys.readouterr().out)["selection_status"] == "restricted_k1"
+
+
+@pytest.mark.parametrize("seen,depth,n,counts", [
+    (1, 100, 20, [20]), (0, 0, 40, [20, 20]), (1, 0, 40, [40]),
+])
+def test_zero_alt_policy(tmp_path, seen, depth, n, counts):
+    src = _write(tmp_path / "zero.tsv", (
+        (str(i), region, a, d-a, observed, .6, "s", 1, 1, 1, 1, 0)
+        for i in range(40) for region in ("a", "b")
+        for a, d, observed in [(30, 100, 1) if region == "a" or i < 20 else (0, depth, seen)]))
+    result = run_workflow(src, tmp_path / "out", FitConfig(2))
+    assert result.summary["retained_mutations"] == n
+    assert result.partition.counts.tolist() == counts
+    assert result.diagnostics["reads"]["policy"] == "zero_alt"
+    assert result.diagnostics["reads"]["imputed_pairs"] == (0 if seen else 20)
+
+
+def test_empty_evidence(tmp_path):
+    with pytest.raises(ValueError, match="No informative"):
+        run_workflow(_fixture(tmp_path, [(0,), (0,)]), tmp_path / "out")
+    src = _write(tmp_path / "partial.tsv", (
+        (str(i), str(j), a, 100-a, 1, .6, "s", 1, 1, 1, 1, j)
+        for i, a in enumerate([12, 18]) for j in range(2)))
+    with pytest.raises(ValueError, match="Regions have no informative"):
+        run_workflow(src, tmp_path / "out")
+    assert not (tmp_path / "out").exists()

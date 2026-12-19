@@ -24,7 +24,7 @@ def check(y, mask, part):
 def test_scalar_against_all_assignments():
     for values in ([1.5, .3, .3, .7, 1., .1, 0.], [.7]*3, [1., 2.], [.1, .2, .3, .1]):
         x = np.array(values)
-        path = dts.scalar_path(x, 4)
+        path = dts.dts_path(x[:, None], np.ones((len(x), 1), bool), 4)
         for k in (1, 2, 3):
             losses = []
             for labels in product(range(k), repeat=len(x)):
@@ -42,7 +42,8 @@ def test_scalar_against_all_assignments():
 
 
 def test_overshoot_does_not_hide_exact_scalar_improvement():
-    path = dts.scalar_path([.5, np.nextafter(.5, 1.), 2.], 3)
+    y = np.array([[.5], [np.nextafter(.5, 1.)], [2.]])
+    path = dts.dts_path(y, np.ones_like(y, bool), 3)
     assert path.partition(2).sse == path.partition(3).sse == 1.
     assert path.partition(3).labels.tolist() == [2, 1, 0]
 
@@ -53,7 +54,8 @@ def test_midpoints_deduplication_and_seed_isolation():
     assert part.labels.tolist() == [0, 1, 1, 0]  # Midpoints prefer higher CCF.
     assert part.centers[:, 0].tolist() == [1., .5]
     d = 2.**-53
-    path = dts.scalar_path([1.-4*d]*3 + [1.-2*d], 2)
+    y = np.array([1.-4*d]*3 + [1.-2*d])[:, None]
+    path = dts.dts_path(y, np.ones_like(y, bool), 2)
     path.free_seed(2)[:] = 0.
     assert path.partition(2).counts.tolist() == [1, 3]
     assert path.partition(2).sse == (2*d)**2
@@ -84,14 +86,14 @@ def test_masked_joint_exact_tie_and_one_ulp():
 
 def test_large_zero_loss_group():
     y = np.full((400_000, 1), .64)
-    part = dts.scalar_path(y[:, 0], 2).partition(2)
+    part = dts.dts_path(y, np.ones_like(y, bool), 2).partition(2)
     assert part.sse == 0.
     dts.validate_projection(y, np.ones_like(y, bool), part)
 
 
 def test_joint_unclipped_and_permuted():
     y = np.array([[1.5, .4], [.4, .4]])
-    part = dts.joint_fit(y, np.ones_like(y, bool), 2)
+    part = dts.dts_path(y, np.ones_like(y, bool), 2).partition(2)
     np.testing.assert_allclose(part.centers[1], [.95, .4])
     assert part.counts.tolist() == [0, 2]
     y = np.array([[1., 1.], [1., .4], [.4, 1.], [1., .4]])
@@ -139,3 +141,20 @@ def test_sweep_monotonicity_and_failed_order(monkeypatch):
     assert len(info["failed_starts"]) + info["duplicate_starts"] == info["starts"] == 13
     with pytest.raises(dts.ProjectionError):
         path.partition(2)
+
+
+def test_stationary_lloyd_skips_only_identical_reprojection(monkeypatch):
+    y = np.array([[1., 1.], [.5, .75], [.5, .75]])
+    mask = np.ones_like(y, bool)
+    original, calls = dts._project, []
+
+    def track(*args):
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(dts, "_project", track)
+    centers = y[:2].copy()
+    assert dts._lloyd(y, mask, centers).sse == 0. and len(calls) == 1
+    centers[1, 0] = np.nextafter(.5, 0.)
+    calls.clear()
+    assert dts._lloyd(y, mask, centers).sse == 0. and len(calls) == 2

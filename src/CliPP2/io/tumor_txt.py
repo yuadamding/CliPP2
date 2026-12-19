@@ -16,8 +16,10 @@ SCHEMA_COLUMNS = (
     "mutation_id", "sample_id", "alt_count", "ref_count", "count_observed",
     "purity", "segment_id", "cn_state_id", "cn_state_fraction", "allele_a_cn", "allele_b_cn",
 )
-_CONTROLS = {"count_observed", "input_excluded", "mapping_genuine", "_mapping_genuine",
-             "normal_cn", "cn_state_id", "cn_state_fraction", "segment_cn_states"}
+_READ_FIELDS = {"count_observed", "input_excluded", "alt_count", "ref_count"}
+_CN_FIELDS = {"mapping_genuine", "_mapping_genuine", "normal_cn", "cn_state_id", "cn_state_fraction",
+              "major_cn", "minor_cn", "total_cn", "allele_a_cn", "allele_b_cn"}
+_CONTROLS = _READ_FIELDS | _CN_FIELDS | {"tumor_id", "segment_cn_states"}
 
 
 def _canonical_id(metadata, path):
@@ -36,7 +38,7 @@ def _canonical_id(metadata, path):
     return _safe_tumor_id(metadata.get("tumor_id", name))
 
 
-def _read_text_table(path, *, columns=SCHEMA_COLUMNS, canonical=True, allow_empty=False):
+def _read_text_table(path, *, columns=SCHEMA_COLUMNS, canonical=True, allow_empty=False, forbidden=()):
     metadata, header, rows = {}, None, deque()
     opener = gzip.open if path.suffix.lower() == ".gz" else open
     with opener(path, "rt", encoding="utf-8", newline="") as handle:
@@ -65,6 +67,9 @@ def _read_text_table(path, *, columns=SCHEMA_COLUMNS, canonical=True, allow_empt
                     if name.lower() in _CONTROLS and name != name.lower():
                         raise TumorTxtError(f"{path}:{number}: use {name.lower()!r}, not {name!r}; "
                                             "control column names are case-sensitive.")
+                misplaced = sorted(set(forbidden).intersection(header))
+                if misplaced:
+                    raise TumorTxtError(f"{path}: misplaced columns: {misplaced}.")
                 if "segment_cn_states" in header:
                     raise TumorTxtError(f"{path}: segment_cn_states is retired; supply one CN state per segment.")
                 missing = sorted(set(columns).difference(header))
@@ -82,6 +87,13 @@ def _read_text_table(path, *, columns=SCHEMA_COLUMNS, canonical=True, allow_empt
         raise TumorTxtError(f"{path} does not contain a table header.")
     if not rows and not allow_empty:
         raise TumorTxtError(f"{path} does not contain any tumor rows.")
+
+    if canonical and "tumor_id" in header:
+        index = header.index("tumor_id")
+        for row in rows:
+            tumor = _safe_tumor_id(row[index])
+            if metadata.setdefault("tumor_id", tumor) != tumor:
+                raise TumorTxtError(f"{path}: conflicting tumor_id values.")
 
     def records():
         while rows:
@@ -164,21 +176,21 @@ def _normalize_row(row, alleles, *, row_number):
         raise TumorTxtError(f"{context} requires representable integer 1 <= allele_a_cn < 2**63 and allele_a_cn >= allele_b_cn.")
     segment_id = _identifier(row["segment_id"], name=f"{context} segment_id")
     genuine = _flag(row, "mapping_genuine", "_mapping_genuine")
-    return mutation_id, sample_id, purity, segment_id, (allele_a, allele_b), counts, genuine
+    return mutation_id, sample_id, purity, segment_id, (row["cn_state_id"], allele_a, allele_b), counts, genuine
 
 
 def _prepare(tumor_id, parsed):
     rows, segments, purities = {}, {}, {}
-    for mutation, region, purity, segment_id, pair, counts, genuine in parsed:
+    for mutation, region, purity, segment_id, state, counts, genuine in parsed:
         unit = mutation, region
         if unit in rows:
             raise TumorTxtError(f"One canonical observation is required per mutation/sample pair: {unit!r}.")
         segment = region, segment_id
-        if segments.setdefault(segment, pair) != pair:
-            raise TumorTxtError(f"CN pair is inconsistent within region/segment {segment!r}.")
+        if segments.setdefault(segment, state) != state:
+            raise TumorTxtError(f"CN state is inconsistent within region/segment {segment!r}.")
         if purities.setdefault(region, purity) != purity:
             raise TumorTxtError(f"purity must be constant across sample {region!r}.")
-        rows[unit] = (*counts, *pair, genuine)
+        rows[unit] = (*counts, *state[1:], genuine)
 
     mutations = tuple(sorted({mutation for mutation, _ in rows}))
     regions = tuple(sorted(purities))

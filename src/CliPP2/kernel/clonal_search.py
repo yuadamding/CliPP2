@@ -24,6 +24,20 @@ class SelectionUnresolved(MixtureConvergenceError):
         self.summary = dict(selection_status=status, reason=reason, **details)
 
 
+def _final(callback, status, rows=(), k=None):
+    if callback is not None:
+        callback(dict(operation="bic_final", provisional=False, selection_status=status,
+                      selected_k=k, bic_curve=tuple(row.copy() for row in rows)))
+
+
+def ensure_selectable(n, max_clusters, progress_callback=None):
+    """Reject automatic singleton selection before allocating a likelihood backend."""
+    if n == 1 and max_clusters > 1:
+        _final(progress_callback, "insufficient_n")
+        raise SelectionUnresolved("insufficient_n", "Automatic BIC needs at least two mutations", orders=())
+    return min(n, max_clusters)
+
+
 @dataclass(frozen=True, slots=True)
 class Order:
     k: int
@@ -138,6 +152,9 @@ def _supported(columns):
     n, k = finite.shape
     if k > n or not finite.any(axis=1).all():
         return False
+    # An impossible reference still pays its weight floor, but cannot claim a row.
+    if not finite[:, 0].any() and np.isneginf(np.asarray(columns)[:, 0]).all():
+        finite = finite[:, 1:]
     return bool(finite.all() or (maximum_bipartite_matching(csr_matrix(finite.T), perm_type="column") >= 0).all())
 
 
@@ -284,14 +301,30 @@ def _saturated_bound(model):
 
 
 def _bernstein_certificate(model):
-    """Prove no mixture improves K=1 for scalar designs with a common slope."""
-    slope = model.scaling[0, 0]
-    if (model.r != 1 or model.n < 2 or not 0. < slope < 1. or not np.all(model.scaling == slope)
-            or model.depth.min() < 1 or model.depth.max() > 512):
+    """Bound K=1 improvement after factoring out regions maximized at C0."""
+    region = 0
+    if model.r > 1:
+        # A >= D*s implies a likelihood ratio <= 1 for all bounded centers.
+        # Compare the stored slope exactly; masked entries have A=D=0.
+        def can_improve(r):
+            for a, d, s in zip(model.alt[:, r], model.depth[:, r], model.scaling[:, r]):
+                p, q = s.as_integer_ratio()
+                if int(a)*q < int(d)*p:
+                    return True
+            return False
+
+        active = [r for r in range(model.r) if can_improve(r)]
+        if len(active) != 1:
+            return False
+        region, = active
+    slope = model.scaling[0, region]
+    depth = model.depth[:, region]
+    if (model.n < 2 or not 0. < slope < 1. or not np.all(model.scaling[:, region] == slope)
+            or depth.min() < 1 or depth.max() > 512):
         return False
     p, q = slope.as_integer_ratio()
     groups = defaultdict(Counter)
-    for d, f in zip(model.depth[:, 0], model.ref[:, 0]):
+    for d, f in zip(depth, model.ref[:, region]):
         groups[int(d)][int(f)] += 1
     degree = max(groups)
     coeff = [0] * (degree + 1)
@@ -313,10 +346,6 @@ def _winner(table):
 
 def _search(model, cap, free_seed, progress_callback=None):
     table = [_Row(k) for k in range(1, cap+1)]
-    if not np.isfinite(model.log_clonal).any():
-        for row in table:
-            row.reason = "No mutation has finite clonal evidence"
-        return table
     farthest = _pilot_centers(model, cap)
     weighted = _pilot_centers(model, cap, model.depth * model.scaling)
     saturated = _saturated_rows(model) if cap >= 3 else None
@@ -337,9 +366,10 @@ def _search(model, cap, free_seed, progress_callback=None):
             elif k == 3:
                 # An imputed zero is a likelihood endpoint. Ordinary Euclidean
                 # splits can miss the face where only one free group has zero CCF.
-                for imputed in (model.observed & ~model.measured)[model.seed_order].T:
-                    if imputed.any() and not imputed.all():
-                        starts.append(np.stack((pilots.center(imputed), pilots.center(~imputed))))
+                for seen, alt in zip(pilots.observed.T, model.alt[model.seed_order].T):
+                    zero, positive = seen & (alt == 0), seen & (alt > 0)
+                    if zero.any() and positive.any():
+                        starts.append(np.stack((pilots.center(zero), pilots.center(positive))))
             if k >= 3 and table[k-2].best is not None:
                 starts.append(_deviance_seed(model, table[k-2].best, saturated))
             seen = set()
@@ -353,6 +383,14 @@ def _search(model, cap, free_seed, progress_callback=None):
         previous = current
         if progress_callback is not None:
             progress_callback(dict(operation="bic_order", provisional=True, **row.summary()))
+
+    # One lower-order start, not an automatic merge: qualify it like every other fit.
+    best = _winner(table)
+    if best is not None and best.score.k >= 3:
+        free, weights = best.free_centers, best.weights
+        drop = min(range(len(free)), key=lambda j: (weights[j+1], *free[j]))
+        w = np.delete(weights, drop + 1)
+        _attempt(model, table, np.delete(free, drop, axis=0), w / w.sum())
 
     # A retry at K can expose new witnesses only at j <= K. Descending order
     # ensures even those in earlier, already visited rows receive their retry.
@@ -374,13 +412,8 @@ def select_order(model, cap, free_seed, progress_callback=None):
     table = _search(model, cap, free_seed, progress_callback)
     rows = tuple(r.summary() for r in table)
 
-    def final(status, selected_k):
-        if progress_callback is not None:
-            progress_callback(dict(operation="bic_final", provisional=False, selection_status=status,
-                                   selected_k=selected_k, bic_curve=tuple(row.copy() for row in rows)))
-
     def fail(status, reason):
-        final(status, None)
+        _final(progress_callback, status, rows)
         raise SelectionUnresolved(status, reason, orders=rows)
 
     def replay(candidate):
@@ -418,5 +451,5 @@ def select_order(model, cap, free_seed, progress_callback=None):
         status = "k1_compared"
     else:
         fail("unresolved_k1", "No qualified K=2 competitor or K=1 certificate")
-    final(status, k)
+    _final(progress_callback, status, rows, k)
     return Order(k, status, freeze_record(rows))
