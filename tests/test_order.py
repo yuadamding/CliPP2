@@ -165,8 +165,8 @@ def test_lower_order_retry(step):
     assert result.k == events[-1]["selected_k"] == 3
     assert events[-1]["bic_curve"][2]["bic"] <= 84.762628
     part = dts_path(data.raw_ccf, data.informative, 6).partition(result.k)
-    # Reversing the axes swaps the lexicographic free labels, not the groups.
-    assert part.labels.tolist() == ([0, 1, 1, 1, 2, 2] if step == 1 else [0, 2, 2, 2, 1, 1])
+    # The same canonical free labels hold in both public region orders.
+    assert part.labels.tolist() == [0, 2, 2, 2, 1, 1]
 
 
 def test_weighted_likelihood_start():

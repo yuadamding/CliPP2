@@ -36,7 +36,33 @@ def _inputs(y, mask):
     if (y.ndim != 2 or not all(y.shape) or y.shape != mask.shape or mask.dtype.kind != "b"
             or not mask.any(axis=1).all() or not np.isfinite(y[mask]).all() or (y[mask] < 0).any()):
         raise ValueError("Require finite nonnegative CCFs with at least one included coordinate per row")
-    return np.where(mask, y, 0.), mask
+    return np.ascontiguousarray(np.where(mask, y, 0.)), np.ascontiguousarray(mask)
+
+
+def region_order(y, mask, *evidence):
+    """Use only geometry until two aligned columns are exactly identical."""
+    if y.shape[1] == 1:
+        return np.array([0])
+
+    def key(j):
+        seen = mask[:, j]
+        v = np.where(seen, y[:, j], 0.).astype(">f8")
+        v[v == 0.] = 0.  # Normalize signed zeros.
+        # Most observed first, then descending marginal and aligned profiles.
+        return (int(seen.sum()), np.sort(v[seen]).tobytes(), seen.tobytes(), v.tobytes(),
+                *(a[:, j].astype(">f8").tobytes() for a in evidence))
+
+    return np.array(sorted(range(y.shape[1]), key=key, reverse=True))
+
+
+def _columns(a, axes):
+    return a if axes is None else np.ascontiguousarray(a[:, axes])
+
+
+def _restore(part, inverse):
+    if inverse is None:
+        return part
+    return Partition(part.labels, part.centers[:, inverse], part.support[:, inverse], part.sse)
 
 
 def _distance(y, mask, center):
@@ -53,9 +79,15 @@ def _closer(y, mask, candidate, incumbent):
     return difference < 0
 
 
-def _project(y, mask, centers):
+def _project(y, mask, centers, *, priority=None):
     # Canonical descending lexicographic order. Reference always wins ties.
-    c = np.unique(centers, axis=0)[::-1]
+    if priority is None:
+        c = np.unique(centers, axis=0)[::-1]
+    else:
+        # Keep the first supplied row only for indistinguishable priorities.
+        _, first = np.unique(centers, axis=0, return_index=True)
+        first.sort()
+        c = centers[first[np.lexsort(-priority[first].T[::-1])]]
     if y.shape[1] == 1:
         # Round each cut *up* to the first binary64 observation in the upper
         # cell. Nearest rounding alone can change a one-ULP decision.
@@ -106,7 +138,22 @@ def project(y, mask, centers):
     if (c.ndim != 2 or c.shape[1] != y.shape[1] or not np.all((c >= 0.) & (c <= 1.))
             or not (c == 1.).all(axis=1).any()):
         raise ProjectionError("Require bounded centers including the all-ones reference")
-    return _project(y, mask, c)
+    if y.shape[1] == 1:
+        return _project(y, mask, c)
+    cols = region_order(y, mask)
+    y, mask, c = (_columns(a, cols) for a in (y, mask, c))
+    # Identical observation columns cannot orient externally supplied centers.
+    # Rank each center by its own profile within those blocks, not the order
+    # of the other centers: sorting/dropping centers must not change replay.
+    same = ((y[:, 1:] == y[:, :-1]) & (mask[:, 1:] == mask[:, :-1])).all(axis=0)
+    priority = None
+    if same.any():
+        priority = c.copy()
+        for block in np.split(np.arange(len(cols)), np.flatnonzero(~same) + 1):
+            if len(block) > 1:
+                priority[:, block] = np.sort(c[:, block], axis=1)[:, ::-1]
+    work = _project(y, mask, c, priority=priority)
+    return _restore(work, np.argsort(cols))
 
 
 def _means(y, part):
@@ -238,9 +285,10 @@ def _lloyd(y, mask, centers):
 
 
 class _Path:
-    """Retain only centers, support and loss; re-project the winner in input order."""
+    """Retain only centers, support and loss; replay in working coordinates before restoring regions."""
 
-    def __init__(self, y, mask):
+    def __init__(self, y, mask, inverse):
+        self._inverse = inverse
         self._y, self._mask = readonly_array(y), readonly_array(mask)
         self._sets, self.failures, self.diagnostics = {}, {}, {}
 
@@ -248,7 +296,7 @@ class _Path:
         if k in self._sets:
             centers, support, _ = self._sets[k]
             if len(centers) == k and (support[1:] > 0).all():
-                return centers[1:].copy()
+                return _columns(centers[1:], self._inverse).copy()
         return None
 
     def partition(self, k):
@@ -258,7 +306,7 @@ class _Path:
         part = _project(self._y, self._mask, centers)
         if not np.array_equal(part.support, support) or part.sse != loss:
             raise ProjectionError("Stored projection did not replay")
-        return part
+        return _restore(part, self._inverse)
 
 
 def dts_path(y, mask, capacity):
@@ -266,7 +314,12 @@ def dts_path(y, mask, capacity):
     if isinstance(capacity, bool) or not isinstance(capacity, Integral) or capacity < 1:
         raise ValueError("Require positive integer capacity")
     y, mask = _inputs(y, mask)
-    path = _Path(y, mask)
+    cols = region_order(y, mask)
+    inverse = None
+    if not np.array_equal(cols, np.arange(y.shape[1])):
+        y, mask = _columns(y, cols), _columns(mask, cols)
+        inverse = np.argsort(cols)
+    path = _Path(y, mask, inverse)
     scalar = y.shape[1] == 1
     if scalar:
         plans = _scalar_centers(y[:, 0], capacity)

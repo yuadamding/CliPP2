@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields, replace
 import json
 from pathlib import Path
 
@@ -13,11 +13,11 @@ from threadpoolctl import threadpool_limits
 from . import __version__
 from .config import FitConfig
 from .io.clonal_reporting import OUTPUT_SCHEMA, write_results
-from .io.data import freeze_record, prepare_fit
+from .io.data import freeze_record, prepare_fit, readonly_array
 from .io.tumor_txt import load_tumor_txt
 from .kernel.clonal_mixture import ClonalModel
 from .kernel.clonal_search import Order, ensure_selectable, select_order
-from .kernel.distance_set import Partition, ProjectionError, dts_path, validate_projection
+from .kernel.distance_set import Partition, ProjectionError, dts_path, region_order, validate_projection
 
 
 def _json_value(value):
@@ -82,6 +82,15 @@ def _disconnected_regions(x, part):
     return disconnected
 
 
+def _working_fit(x):
+    axes = region_order(x.raw_ccf, x.informative, x.measured, x.alt, x.depth, x.scaling)
+    if np.array_equal(axes, np.arange(len(axes))):
+        return x, None
+    arrays = {f.name: readonly_array(a[:, axes]) for f in fields(x)
+              if isinstance(a := getattr(x, f.name), np.ndarray)}
+    return replace(x, region_ids=tuple(x.region_ids[j] for j in axes), **arrays), np.argsort(axes)
+
+
 def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=None):
     """Fit once. No likelihood centers, weights or labels enter publication."""
     if not isinstance(config, FitConfig):
@@ -96,12 +105,15 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
     limits = nullcontext() if config.cpu_threads is None else threadpool_limits(config.cpu_threads, user_api="blas")
     with limits:
         cap = ensure_selectable(len(x.mutation_ids), config.max_clusters, progress_callback)
-        geometry = dts_path(x.raw_ccf, x.informative, cap)
-        with ClonalModel(x, device=config.device) as model:
+        work, inverse = _working_fit(x)
+        geometry = dts_path(work.raw_ccf, work.informative, cap)
+        with ClonalModel(work, device=config.device) as model:
             order = select_order(model, cap, geometry.free_seed, progress_callback)
         try:
             part = geometry.partition(order.k)
-            validate_projection(x.raw_ccf, x.informative, part)
+            validate_projection(work.raw_ccf, work.informative, part)
+            if inverse is not None:
+                part = Partition(part.labels, part.centers[:, inverse], part.support[:, inverse], part.sse)
         except ProjectionError as error:
             error.summary = dict(selection_status=order.status, selected_k=order.k, bic_curve=order.rows,
                                  projection_status="failed", reason=str(error))

@@ -91,6 +91,7 @@ class _PilotGeometry:
             raise ValueError('Pilot geometry requires finite observed pilots and a finite pooled fallback')
         self.values = np.where(self.observed, pilots, 0.)
         self.counts = self.observed.sum(axis=1)
+        self.first_ties = []
 
     def center(self, rows):
         count = self.observed[rows].sum(axis=0)
@@ -101,9 +102,9 @@ class _PilotGeometry:
         return (np.where(self.observed[rows], (self.values[rows]-center)**2, 0.).sum(axis=1)
                 / self.counts[rows])
 
-    def split(self, rows):
+    def split(self, rows, *, keep_ties=False):
         """Split on observed coordinates, assigning missing rows by other coordinates."""
-        best = None
+        best, options = None, []
         for r in range(self.values.shape[1]):
             seen = rows[self.observed[rows, r]]
             if len(seen) < 2:
@@ -114,13 +115,21 @@ class _PilotGeometry:
             gap = float(gaps[cut - 1])
             if gap == 0.:
                 continue
-            key = (-gap, -min(cut, len(ordered)-cut), r)
-            if best is None or key < best[0]:
-                best = key, ordered[:cut], ordered[cut:], r
+            key = (-gap, -min(cut, len(ordered)-cut))
+            if best is None or key < best:
+                best, options = key, []
+            if key == best and (keep_ties or not options):
+                options.append((ordered[:cut], ordered[cut:], r))
         if best is None:
             middle = len(rows)//2
             return rows[:middle], rows[middle:]
-        _, left, right, r = best
+        # Retain equally ranked first splits for the two-free-center start.
+        for option in options[1:]:
+            pair = self._finish_split(rows, *option)
+            self.first_ties.append(_interior([self.center(g) for g in pair]))
+        return self._finish_split(rows, *options[0])
+
+    def _finish_split(self, rows, left, right, r):
         missing = rows[~self.observed[rows, r]]
         da = self.distance(self.center(left), missing)
         db = self.distance(self.center(right), missing)
@@ -135,7 +144,7 @@ class _PilotGeometry:
             if k > 1:
                 j = min((i for i, g in enumerate(groups) if len(g) > 1), key=lambda i: (
                     -float(self.distance(centers[i], groups[i]).sum()), -len(groups[i]), int(groups[i][0])))
-                left, right = self.split(groups[j])
+                left, right = self.split(groups[j], keep_ties=k == 2 and maximum >= 3)
                 groups[j], centers[j] = left, self.center(left)
                 groups.append(right)
                 centers.append(self.center(right))
@@ -369,6 +378,7 @@ def _search(model, cap, free_seed, progress_callback=None):
                 for c in _GRID:
                     _k2_screen(model, table, c)
             elif k == 3:
+                starts.extend(pilots.first_ties)
                 # An imputed zero is a likelihood endpoint. Ordinary Euclidean
                 # splits can miss the face where only one free group has zero CCF.
                 for seen, alt in zip(pilots.observed.T, model.alt[model.seed_order].T):

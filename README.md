@@ -101,9 +101,16 @@ unless `--max-clusters 1` explicitly restricts the fit to the reference.
 
 Assign each raw vector (h/m, or zero for imputed reads) to its nearest center
 by unweighted squared distance on informative coordinates. One region uses
-exact dynamic programming. Joint fits use multistart masked Lloyd updates;
-these are local solutions and can depend on region order. Centers are bounded
-to [0,1]. Ties favor C0, then descending lexicographic center order.
+exact dynamic programming. Joint fits use multistart masked Lloyd updates in a
+fixed internal region order derived from the informative masks and raw CCFs.
+Centers are bounded to [0,1]. Ties favor C0, then descending lexicographic
+center order in those internal coordinates. Results return to public region
+order with their canonical free labels. The mixture uses the same geometry
+order with observation data resolving identical columns.
+
+With mutation IDs and the numerical environment fixed, renaming regions
+does not change cluster labels or selected K. The joint solver still finds
+local solutions. Compare older results by membership, not free-cluster IDs.
 
 ## Output
 
