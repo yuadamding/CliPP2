@@ -1,10 +1,11 @@
 """Standalone read evidence, independent of clustering and selected capacity."""
 from dataclasses import replace
+from fractions import Fraction
 
 import numpy as np
 import pytest
 
-from CliPP2 import TumorData
+from CliPP2 import TumorData, smf
 from CliPP2.smf import SMFDesign, _invert, _support, _tables, assess_smf
 
 
@@ -136,3 +137,85 @@ def test_purity_twins_and_deep_counts():
         result = assess_smf(replace(data, purity=np.full((len(a), 1), .70)), design)
         assert result == assess_smf(replace(data, purity=np.full((len(a), 1), .658)), design)
     assert result["status"] == "indeterminate"
+
+
+def test_split_envelope_with_gaps():
+    scores = np.array([[2., .1, 1., 1.5, .5], [.5, .2, .25, .9, 2.]])
+    keep = np.array([True, False, True, False, True])
+    left, right = smf._envelope(scores, keep, .25, split=True)
+    assert np.array_equal(np.maximum(left, right), smf._envelope(scores, keep, .25))
+    assert np.array_equal(right, smf._envelope(scores, keep, .25, right=True))
+    # The retained binomial probabilities at the split are proportional to 81:54:1.
+    mean = scores[:, keep] @ [81, 54, 1] / 136
+    assert np.all(np.minimum(left, right) >= mean)
+
+
+def test_depth_caps():
+    a, b = Fraction(1, 5), Fraction(1, 2)
+    assert smf._cap({a: 699, b: 13301}, 700) == (b, a)
+    assert smf._cap({b: 13300, a: 700}, 700) == (a, b)
+    assert smf._cap({Fraction(1, 100): 2, b: 98}, 5) == (b, Fraction(float(Fraction(15, 49))))
+    for v in (a, Fraction(0)):
+        assert smf._cap({v: 40}, 2) == (v, v)
+
+
+def test_joint_calibration():
+    groups = [(np.ones((14, 1)), [8], np.ones(14), np.full(14, .5))]
+    caps = (Fraction(1, 2),)*14
+    bands = [np.full((4, 14), .75)]
+
+    def gain(h):
+        return Fraction(smf._coefficient(groups, bands, caps, caps, h))
+
+    assert gain(0) == 0
+    assert Fraction(1, 3) - Fraction(1, 10**35) < gain(1) <= Fraction(1, 3)
+    assert gain(3) == 1
+    # No single interval contains both halves' worst-case probabilities.
+    bands[0][:2, :7] = bands[0][2:, 7:] = 1
+    assert smf._charge(groups, bands, caps, 1) == 7 + 7*.75
+    bands[0][:] = 1
+    assert gain(4) == 0
+
+
+def test_uncertified_adjustment_keeps_baseline():
+    groups = [(np.ones((14, 1)), [n], np.ones(14), np.full(14, r))
+              for n, r in [(2, .9), (38, .5)]]
+    old = _invert(groups, 40, 40, DESIGN)
+    assert 0 < old < 40
+    for value in (np.nan, 1.):
+        bands = [np.full((4, 14), value)]*2
+        assert _invert(groups, 40, 40, DESIGN, bands=bands) == old
+
+
+def test_depth_crossing(monkeypatch):
+    from scipy.stats import binom
+
+    design = replace(DESIGN, min_alt=5)
+    rng = np.random.default_rng(20261218)
+
+    def sample(d, n):
+        a = np.arange(5, 3*d//4+1)
+        p = binom.pmf(a, d, .246)
+        return rng.choice(a, n, p=p/p.sum())
+
+    shared = np.r_[sample(100, 13300), sample(50, 699)]
+    pair = [_data(np.r_[shared, x], np.repeat([100, 50, d], [13300, 699, 1])[:, None])
+            for x, d in [(24, 100), (12, 50)]]
+    revised = [assess_smf(data, design) for data in pair]
+    assert all(r["status"] == "high_supported" for r in revised)
+    lo, hi = [r["lower_count"] for r in revised]
+    monkeypatch.setattr(smf, "_invert", lambda *args, **kw: _invert(*args))
+    a, b = [assess_smf(data, design)["lower_count"] for data in pair]
+    assert b-a > 400 and lo >= a and hi >= b and abs(lo-hi) <= 2
+
+
+def test_mixed_depth_retained_denominator():
+    a = np.tile([5, 6, 7, 8], 200)
+    d = np.repeat([50, 100], 400)
+    major = np.repeat([1, 2], [760, 40])
+    results = [assess_smf(_data(a[::step], d[::step, None], major[::step, None]), DESIGN)
+               for step in (1, -1)]
+    assert results[0] == results[1]
+    assert results[0]["status"] == "indeterminate"
+    assert results[0]["lower_count"] <= results[0]["usable_n"] == 760
+    assert results[0]["retained_n"] == 800
