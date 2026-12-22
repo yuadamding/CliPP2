@@ -7,7 +7,6 @@ from threading import Lock
 from weakref import finalize
 
 import numpy as np
-from scipy.special import xlog1py, xlogy
 
 
 def _library():
@@ -33,20 +32,16 @@ def _library():
 class CudaEmissions:
     """One fit's resident counts, binomial constants, and slope-basis indices."""
 
-    def __init__(self, scaling, constants, alt, ref, slope_tables):
+    def __init__(self, index, bases, alt, ref, constants):
         open_, self._evaluate, close, self._error = _library()
-        self._shape = scaling.shape
-        self._slopes = np.concatenate([values for values, _ in slope_tables])
-        self._regions = np.repeat(np.arange(self._shape[1]), [len(v) for v, _ in slope_tables])
-        index = np.empty(self._shape, dtype=np.uintp)
-        offset = 0
-        for region, (values, inverse) in enumerate(slope_tables):
-            index[:, region] = inverse + offset
-            offset += len(values)
+        self._shape, self._bases = alt.shape, bases
+        index = np.ascontiguousarray(index, dtype=np.uintp)
+        if index.shape != self._shape or index.max() >= bases:
+            raise ValueError("Invalid CUDA slope index.")
         cells = np.stack((alt, ref, constants))
         self._lock = Lock()
         self._handle = ct.c_void_p()
-        self._check(open_(ct.byref(self._handle), alt.size, offset, index, cells), "initialization")
+        self._check(open_(ct.byref(self._handle), alt.size, bases, index, cells), "initialization")
         self._release = finalize(self, close, self._handle)
 
     def _check(self, status, operation):
@@ -57,12 +52,10 @@ class CudaEmissions:
         with self._lock:
             self._release()
 
-    def regional_columns(self, center):
-        center = np.broadcast_to(center, (self._shape[1],))
-        p = np.minimum(1., self._slopes * center[self._regions])
-        # Use SciPy for these values on both devices; CUDA libdevice log/log1p
-        # need not round to the same bits. The GPU expands the compact basis.
-        logs = np.stack((xlogy(1., p), xlog1py(1., -p)))
+    def assemble(self, log_p, log_ref):
+        logs = np.stack((log_p, log_ref))
+        if logs.shape != (2, self._bases):
+            raise ValueError("Invalid CUDA log basis.")
         result = np.empty(self._shape, dtype=np.float64)
         with self._lock:
             if not self._release.alive:

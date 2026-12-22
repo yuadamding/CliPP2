@@ -40,9 +40,9 @@ def _regions(path: Path) -> tuple[Path, ...]:
 def _integer(value: str, *, name: str, minimum: int = 0) -> int:
     if value == ".":
         raise TumorTxtError(f"{name} may not be missing.")
-    if not value.isascii() or not value.isdecimal() or int(value) < minimum:
+    if not value.isascii() or not value.isdecimal() or (number := int(value)) < minimum:
         raise TumorTxtError(f"{name} must be an integer >= {minimum}.")
-    return int(value)
+    return number
 
 
 def _read_region(path, alleles, tumor_id):

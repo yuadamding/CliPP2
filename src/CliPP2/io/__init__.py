@@ -19,7 +19,7 @@ def _identifier(value: object, *, name: str) -> str:
 
 def _safe_tumor_id(value: object) -> str:
     tumor_id = _identifier(value, name="tumor_id")
-    if tumor_id in {".", ".."} or "/" in tumor_id or "\\" in tumor_id:
+    if tumor_id == ".." or "/" in tumor_id or "\\" in tumor_id:
         raise TumorTxtError("tumor_id must be a safe single path component without separators.")
     return tumor_id
 

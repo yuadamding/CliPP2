@@ -122,16 +122,17 @@ class ClonalModel:
             self._log_alt = np.log(self.scaling * self.alt)
             self._log_ref = np.log(self.scaling * self.ref)
 
-        # Pack the region-specific slope tables once, just as in the CUDA adapter.
+        # CPU derivatives and both emission backends share one packed slope basis.
+        sizes = [len(v) for v, _ in self._slopes]
         self._basis = np.concatenate([values for values, _ in self._slopes])
-        self._regions = np.repeat(np.arange(self.r), [len(v) for v, _ in self._slopes])
-        offsets = np.cumsum([0] + [len(v) for v, _ in self._slopes[:-1]])
+        self._regions = np.repeat(np.arange(self.r), sizes)
+        offsets = np.cumsum([0] + sizes[:-1])
         self._index = np.column_stack([i + j for (_, i), j in zip(self._slopes, offsets)])
 
         if device == "cuda":
             from .cuda import CudaEmissions
 
-            self._cuda_emissions = CudaEmissions(self.scaling, self.constants, self.alt, self.ref, self._slopes)
+            self._cuda_emissions = CudaEmissions(self._index, len(self._basis), self.alt, self.ref, self.constants)
         try:
             self.log_clonal = readonly_array(self.regional_columns(np.ones(self.r)).sum(axis=1))
             # Preserve the pinned pilot rounding, independently of raw DTS values.
@@ -172,12 +173,21 @@ class ClonalModel:
             return float(fallback)
         return _fixed_multiplicity_coordinate(alt, slopes, ref_mass)
 
-    def _terms(self, center, *, gradient=False):
-        # Evaluate the same SciPy logs once per distinct regional slope.
+    def regional_columns(self, center, *, gradient=False):
+        """Assemble regional log masses and, when needed, their endpoint-safe gradient terms."""
         center = np.asarray(center)
         if center.shape != (self.r,):
             center = np.broadcast_to(center, (self.r,))
         p = np.minimum(1., self._basis * center[self._regions])
+        # Use SciPy on both devices: libdevice log/log1p can round differently.
+        log_p, log_ref = xlogy(1., p), xlog1py(1., -p)
+        regional = None
+        if self._device == "cuda":
+            if self._cuda_emissions is None:
+                raise RuntimeError("CUDA model is closed.")
+            regional = self._cuda_emissions.assemble(log_p, log_ref)
+            if not gradient:
+                return regional
 
         def expand(logs, count):
             values = logs[self._index]
@@ -191,17 +201,11 @@ class ClonalModel:
 
             return product(count), product(np.maximum(0., count - 1.)) if gradient else None
 
-        a, da = expand(xlogy(1., p), self.alt)
-        f, df = expand(xlog1py(1., -p), self.ref)
-        return a, f, da, df
-
-    def regional_columns(self, center):
-        if self._device == "cuda":
-            if self._cuda_emissions is None:
-                raise RuntimeError("CUDA model is closed.")
-            return self._cuda_emissions.regional_columns(center)
-        a, f, _, _ = self._terms(center)
-        return self.constants + a + f
+        a, da = expand(log_p, self.alt)
+        f, df = expand(log_ref, self.ref)
+        if regional is None:
+            regional = self.constants + a + f
+        return (regional, a, f, da, df) if gradient else regional
 
     def log_columns(self, centers):
         columns = [self.log_clonal]
@@ -283,9 +287,7 @@ def center_gradient(model, state):
     grad = np.zeros_like(state.centers)
 
     def component(center, weight):
-        a, f, da, df = model._terms(center, gradient=True)
-        regional = (model.regional_columns(center) if model._device == "cuda"
-                    else model.constants + a + f)
+        regional, a, f, da, df = model.regional_columns(center, gradient=True)
         # Match the original left and right prefix sums, vectorizing over rows.
         cavity = np.zeros_like(regional)
         for j in range(1, model.r):

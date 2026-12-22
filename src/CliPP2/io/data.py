@@ -138,25 +138,23 @@ class TumorData:
         if missing.any():
             if np.any(missing & ~self.mapping_genuine):
                 raise ValueError("Imputation requires genuine, unambiguous single-state CN mapping")
-            depth, medians = self._imputed_depths(missing)
+            depth, medians = self._imputed_depths(missing, measured & ~excluded[:, None])
             object.__setattr__(self, "total_counts", readonly_array(depth))
             object.__setattr__(self, "alt_counts", readonly_array(np.where(missing, 0., self.alt_counts)))
         object.__setattr__(self, "count_imputed", readonly_array(missing))
-        # Inactive coordinates are neutral placeholders. Only informative
-        # zeros from missing reads participate in projection.
-        raw[~self.informative] = 0.
+        # Only measured coordinates were filled. Neutralize entire failed rows.
+        raw[excluded] = 0.
         object.__setattr__(self, "raw_ccf", readonly_array(raw))
         report.update(policy="zero_alt", imputed_pairs=int(missing.sum()), regional_medians=medians)
         object.__setattr__(self, "read_count_report", freeze_record(report))
 
-    def _imputed_depths(self, missing):
+    def _imputed_depths(self, missing, donors):
         """Use retained measured depths only; round a half-integer median up."""
         depth = self.total_counts.copy()
-        measured = self.measured & ~self.empirical_cp_excluded[:, None]
         medians = {}
         for j in np.flatnonzero(missing.any(axis=0)):
             region = self.region_ids[j]
-            values = np.sort(depth[measured[:, j], j])
+            values = np.sort(depth[donors[:, j], j])
             n = len(values)
             if not n:
                 raise ValueError(f"No regional median is available for {region!r} after empirical CP filtering.")
@@ -170,9 +168,8 @@ class TumorData:
 
     @property
     def informative(self):
-        measured = self.measured
-        eligible = measured.any(axis=1) & ~self.empirical_cp_excluded
-        return (measured | self.count_imputed) & eligible[:, None]
+        # Imputation was restricted to retained rows with a measured donor region.
+        return (self.measured & ~self.empirical_cp_excluded[:, None]) | self.count_imputed
 
     @property
     def measured(self):

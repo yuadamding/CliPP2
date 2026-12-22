@@ -1,5 +1,6 @@
 """Private, fixed-dose likelihood search. Only the selected capacity crosses into DTS."""
 from collections import Counter, defaultdict
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from math import comb
@@ -98,7 +99,7 @@ class _PilotGeometry:
         return np.divide(self.values[rows].sum(axis=0), count,
                          out=self.pooled.copy(), where=count > 0)
 
-    def distance(self, center, rows=slice(None)):
+    def distance(self, center, rows):
         return (np.where(self.observed[rows], (self.values[rows]-center)**2, 0.).sum(axis=1)
                 / self.counts[rows])
 
@@ -162,18 +163,19 @@ def _supported(columns):
     if k > n or not finite.any(axis=1).all():
         return False
     # An impossible reference still pays its weight floor, but cannot claim a row.
-    if not finite[:, 0].any() and np.isneginf(np.asarray(columns)[:, 0]).all():
+    if np.isneginf(np.asarray(columns)[:, 0]).all():
         finite = finite[:, 1:]
     return bool(finite.all() or (maximum_bipartite_matching(csr_matrix(finite.T), perm_type="column") >= 0).all())
 
 
+def _cpu_rows(model, p):
+    """Direct binomial mass, independent of the optimizer's packed basis."""
+    return (model.constants + xlogy(model.alt, p) + xlog1py(model.ref, -p)).sum(axis=1)
+
+
 def _cpu_columns(model, free):
-    columns = []
-    for center in full_centers(free):
-        p = np.minimum(1., model.scaling * center)
-        ell = model.constants + xlogy(model.alt, p) + xlog1py(model.ref, -p)
-        columns.append(ell.sum(axis=1))
-    return np.column_stack(columns)
+    return np.column_stack([_cpu_rows(model, np.minimum(1., model.scaling * center))
+                            for center in full_centers(free)])
 
 
 def _replay(model, free, weights):
@@ -251,11 +253,13 @@ def _recovery_seeds(model, table, row):
             yield centers, weights
             return
         cols = model.log_columns(centers)
-        try:
-            profiled = weight_profile(cols, weights, 1./model.n)
-        except WeightConvergenceError:
-            profiled = None
-        if profiled is None or np.any(profiled[1:] == 0.) or model.r > 1:
+        # Joint retries always start with an EM step; only scalar retries
+        # need a weight solve to decide whether to take that step.
+        profiled = None
+        if model.r == 1:
+            with suppress(WeightConvergenceError):
+                profiled = weight_profile(cols, weights, 1./model.n)
+        if profiled is None or np.any(profiled[1:] == 0.):
             joint = cols + np.log(weights)
             tau = np.exp(joint - logsumexp(joint, axis=1, keepdims=True))
             centers = np.array([model.center_mle(p, c) for p, c in zip(tau[:, 1:].T, centers)])
@@ -289,7 +293,7 @@ def _attempt(model, table, centers, weights, *, retry=False):
 def _saturated_rows(model):
     """Maximum binomial log mass with a separate bounded CCF for every cell."""
     p = np.where(model.observed, model.scaling*np.nan_to_num(model.pilots), 0.)
-    return (model.constants + xlogy(model.alt, p) + xlog1py(model.ref, -p)).sum(axis=1)
+    return _cpu_rows(model, p)
 
 
 def _deviance_seed(model, fit, saturated):

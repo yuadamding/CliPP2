@@ -30,6 +30,12 @@ class Partition:
         counts = np.bincount(self.labels, minlength=len(self.centers))
         object.__setattr__(self, "counts", readonly_array(counts))
 
+    def restore_regions(self, inverse):
+        """Restore the caller's coordinates without changing canonical labels."""
+        if inverse is None:
+            return self
+        return Partition(self.labels, self.centers[:, inverse], self.support[:, inverse], self.sse)
+
 
 def _inputs(y, mask):
     y, mask = np.asarray(y, float), np.asarray(mask)
@@ -56,13 +62,8 @@ def region_order(y, mask, *evidence):
 
 
 def _columns(a, axes):
-    return a if axes is None else np.ascontiguousarray(a[:, axes])
-
-
-def _restore(part, inverse):
-    if inverse is None:
-        return part
-    return Partition(part.labels, part.centers[:, inverse], part.support[:, inverse], part.sse)
+    """Return an independent contiguous array, including for an identity seed."""
+    return a.copy() if axes is None else np.ascontiguousarray(a[:, axes])
 
 
 def _distance(y, mask, center):
@@ -133,7 +134,10 @@ def _project(y, mask, centers, *, priority=None):
 
 def project(y, mask, centers):
     """Assign to supplied centers, merging duplicates and dropping empty free cells."""
-    y, mask = _inputs(y, mask)
+    return _project_supplied(*_inputs(y, mask), centers)
+
+
+def _project_supplied(y, mask, centers):
     c = np.asarray(centers, float)
     if (c.ndim != 2 or c.shape[1] != y.shape[1] or not np.all((c >= 0.) & (c <= 1.))
             or not (c == 1.).all(axis=1).any()):
@@ -152,8 +156,7 @@ def project(y, mask, centers):
         for block in np.split(np.arange(len(cols)), np.flatnonzero(~same) + 1):
             if len(block) > 1:
                 priority[:, block] = np.sort(c[:, block], axis=1)[:, ::-1]
-    work = _project(y, mask, c, priority=priority)
-    return _restore(work, np.argsort(cols))
+    return _project(y, mask, c, priority=priority).restore_regions(np.argsort(cols))
 
 
 def _means(y, part):
@@ -170,7 +173,7 @@ def _means(y, part):
 def validate_projection(y, mask, part):
     """Require canonical nearest labels, matching support, SSE and bounded means."""
     y, mask = _inputs(y, mask)
-    replay = project(y, mask, part.centers)
+    replay = _project_supplied(y, mask, part.centers)
     if (not np.array_equal(replay.labels, part.labels)
             or not np.array_equal(replay.centers, part.centers)
             or not np.array_equal(replay.support, part.support)
@@ -296,7 +299,7 @@ class _Path:
         if k in self._sets:
             centers, support, _ = self._sets[k]
             if len(centers) == k and (support[1:] > 0).all():
-                return _columns(centers[1:], self._inverse).copy()
+                return _columns(centers[1:], self._inverse)
         return None
 
     def partition(self, k):
@@ -306,7 +309,7 @@ class _Path:
         part = _project(self._y, self._mask, centers)
         if not np.array_equal(part.support, support) or part.sse != loss:
             raise ProjectionError("Stored projection did not replay")
-        return _restore(part, self._inverse)
+        return part.restore_regions(self._inverse)
 
 
 def dts_path(y, mask, capacity):

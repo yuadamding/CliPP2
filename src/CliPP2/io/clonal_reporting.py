@@ -1,12 +1,10 @@
 """Publish only the validated geometric partition."""
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 import csv
 from math import isnan
 import os
 from pathlib import Path
 import tempfile
-
-import numpy as np
 
 from . import _safe_tumor_id
 
@@ -16,38 +14,33 @@ OUTPUT_SUFFIXES = ("mutation_clusters.tsv", "cluster_centers.tsv",
                    "mutation_region_multiplicity.tsv")
 
 
-def _rows(tumor, result, suffix):
+def _estimate(value):
+    return "NA" if isnan(value) else format(value, ".17g")
+
+
+def _write_tables(tumor, result, targets):
+    """Format each mutation's CCFs once for both the wide and regional tables."""
     part = result.partition
-    centers = part.centers.copy()
-    centers[1:][part.support[1:] == 0] = np.nan
+    centers = [[_estimate(v) if j == 0 or n else "NA" for v, n in zip(row, part.support[j])]
+               for j, row in enumerate(part.centers)]
     phi = tuple("phi_" + r for r in result.region_ids)
-    if suffix == OUTPUT_SUFFIXES[1]:
-        yield "tumor_id", "cluster_label", "cluster_size", *phi
+    with ExitStack() as stack:
+        wide, groups, regional = (
+            csv.writer(stack.enter_context(path.open("w", encoding="utf-8", newline="")),
+                       delimiter="\t", lineterminator="\n") for path in targets)
+        wide.writerow(("tumor_id", "mutation_id", "cluster_label", *phi))
+        groups.writerow(("tumor_id", "cluster_label", "cluster_size", *phi))
+        regional.writerow(("tumor_id", "mutation_id", "region_id", "phi", "multiplicity_call"))
         for label, size in enumerate(part.counts):
-            yield tumor, label, size, *centers[label]
-        return
-    wide = suffix == OUTPUT_SUFFIXES[0]
-    if wide:
-        yield "tumor_id", "mutation_id", "cluster_label", *phi
-    else:
-        yield "tumor_id", "mutation_id", "region_id", "phi", "multiplicity_call"
-    for i, mutation in enumerate(result.mutation_ids):
-        label = part.labels[i]
-        ccf = np.where(result.informative[i], centers[label], np.nan)
-        if wide:
-            yield tumor, mutation, label, *ccf
-        else:
+            groups.writerow((tumor, label, size, *centers[label]))
+        for i, mutation in enumerate(result.mutation_ids):
+            label = part.labels[i]
+            mask = result.informative[i]
+            ccf = [v if use else "NA" for v, use in zip(centers[label], mask)]
+            wide.writerow((tumor, mutation, label, *ccf))
             for j, region in enumerate(result.region_ids):
-                call = result.fixed_multiplicity[i, j] if result.informative[i, j] else np.nan
-                yield tumor, mutation, region, ccf[j], call
-
-
-def _write_table(path, tumor, result, suffix):
-    with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-        for row in _rows(tumor, result, suffix):
-            writer.writerow(("NA" if isnan(v) else format(v, ".17g")) if isinstance(v, (float, np.floating)) else v
-                            for v in row)
+                call = _estimate(result.fixed_multiplicity[i, j]) if mask[j] else "NA"
+                regional.writerow((tumor, mutation, region, ccf[j], call))
 
 
 def write_results(tumor_id, result, output_dir):
@@ -60,8 +53,7 @@ def write_results(tumor_id, result, output_dir):
     outdir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".clipp2-publication-", dir=outdir.parent) as tmp:
         staged = Path(tmp)
-        for suffix, path in paths.items():
-            _write_table(staged / path.name, tumor_id, result, suffix)
+        _write_tables(tumor_id, result, (staged / path.name for path in paths.values()))
         outdir.mkdir(exist_ok=False)
         owner = outdir.lstat()
         try:

@@ -64,16 +64,17 @@ class FitResult:
             default=_json_value, allow_nan=False)
 
 
-def _disconnected_regions(x, part):
+def _disconnected_regions(x, part, measured):
     """Report unlinked measured regions within each public free cluster."""
     disconnected = {}
     if len(x.region_ids) < 2:
         return disconnected
-    for label in range(1, len(part.centers)):
-        group = x.measured[part.labels == label]
-        regions = np.flatnonzero(group.any(axis=0))
-        group = group[:, regions]
-        if len(regions) < 2 or group.all(axis=1).any():
+    for label, counts in enumerate(measured[1:], 1):
+        regions = np.flatnonzero(counts)
+        if len(regions) < 2:
+            continue
+        group = x.measured[np.ix_(part.labels == label, regions)]
+        if group.all(axis=1).any():
             continue
         count, membership = connected_components(group.T @ group, directed=False)
         if count > 1:
@@ -112,8 +113,7 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
         try:
             part = geometry.partition(order.k)
             validate_projection(work.raw_ccf, work.informative, part)
-            if inverse is not None:
-                part = Partition(part.labels, part.centers[:, inverse], part.support[:, inverse], part.sse)
+            part = part.restore_regions(inverse)
         except ProjectionError as error:
             error.summary = dict(selection_status=order.status, selected_k=order.k, bic_curve=order.rows,
                                  projection_status="failed", reason=str(error))
@@ -122,7 +122,7 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
         np.add.at(measured, part.labels, x.measured)
         diagnostics = freeze_record(dict(
             reads=data.read_count_report, measured_support=measured, imputed_support=part.support - measured,
-            disconnected_regions=_disconnected_regions(x, part),
+            disconnected_regions=_disconnected_regions(x, part, measured),
             projections=geometry.diagnostics, projection_failures=geometry.failures))
         result = FitResult(data.tumor_id, config, len(data.mutation_ids), x.mutation_ids,
                            x.region_ids, x.fixed_multiplicity, x.input_excluded, x.informative,
