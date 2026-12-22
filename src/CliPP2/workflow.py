@@ -127,5 +127,5 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
         result = FitResult(data.tumor_id, config, len(data.mutation_ids), x.mutation_ids,
                            x.region_ids, x.fixed_multiplicity, x.input_excluded, x.informative,
                            order, part, diagnostics)
-    write_results(result.tumor_id, result, output)
+    write_results(result, output)
     return result

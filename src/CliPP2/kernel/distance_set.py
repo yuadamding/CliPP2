@@ -182,7 +182,7 @@ def validate_projection(y, mask, part):
         raise ProjectionError("Inconsistent CCF projection")
 
 
-def _extend(previous, w, s, t, scale, j):
+def _extend(previous, w, s, scale, j):
     """One Monge DP row. Leftmost optimal cuts increase monotonically."""
     n = len(w) - 1
     costs, cuts = [0] * (n+1), [0] * (n+1)
@@ -191,15 +191,15 @@ def _extend(previous, w, s, t, scale, j):
         if first > last:
             return
         i = (first + last) // 2
-        wi, si, ti = w[i], s[i], t[i]
+        wi, si = w[i], s[i]
         lowest = None
         for h in range(left, min(i-1, right)+1):
             weight, total = wi-w[h], si-s[h]
-            # Exact SSE of the rounded mean. Floating moments can lose an
-            # entire near-coincident block after prefix subtraction.
+            # Exact SSE change from assigning this block to the rounded
+            # mean instead of C0. The sum of squared observations cancels.
             p, q = (total / (weight*scale)).as_integer_ratio()
             u = p << (scale.bit_length() - q.bit_length())
-            loss = previous[h] + ti-t[h] + u*(weight*u - 2*total)
+            loss = previous[h] + (u-scale)*(weight*(u+scale) - 2*total)
             if lowest is None or loss < lowest:
                 lowest, best = loss, h
         costs[i], cuts[i] = lowest, best
@@ -218,20 +218,18 @@ def _scalar_centers(y, capacity):
     # means. A positive mean is >= the smallest quantum divided by N.
     bits = max((q.bit_length()-1 for _, q in ratios), default=0)
     scale = 1 << min(1074, bits + len(y).bit_length() + 52)
-    w, s, t = [0], [0], [0]
+    w, s = [0], [0]
     for a, (p, q) in zip(mass.tolist(), ratios, strict=True):
         x = p * (scale//q)
         w.append(w[-1]+a)
         s.append(s[-1]+a*x)
-        t.append(t[-1]+a*x*x)
-    ref = [a*scale**2 - 2*b*scale + d for a, b, d in zip(w, s, t)]
     costs, cuts = [0], []
-    best = (ref[-1], 0, 0)
+    best = (0, 0, 0)
     for j in range(capacity):
         if 0 < j <= len(v):
-            costs, row = _extend(costs, w, s, t, scale, j)
+            costs, row = _extend(costs, w, s, scale, j)
             cuts.append(row)
-            best = min(best, min((costs[i]+ref[-1]-ref[i], j, i) for i in range(j, len(w))))
+            best = min(best, min((costs[i], j, i) for i in range(j, len(w))))
         _, used, i = best
         c = [1.]
         for h in reversed(range(used)):
