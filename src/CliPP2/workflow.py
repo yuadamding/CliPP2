@@ -85,11 +85,15 @@ def _disconnected_regions(x, part, measured):
 
 def _working_fit(x):
     axes = region_order(x.raw_ccf, x.informative, x.measured, x.alt, x.depth, x.scaling)
-    if np.array_equal(axes, np.arange(len(axes))):
-        return x, None
-    arrays = {f.name: readonly_array(a[:, axes]) for f in fields(x)
+    # Use the same reduction order for identical evidence, regardless of IDs.
+    keys = (x.informative, x.raw_ccf, x.measured, x.alt, x.depth, x.scaling)
+    rows = np.lexsort(tuple(a[:, j] for a in keys for j in axes)[::-1])
+    ix = np.ix_(rows, axes)
+    arrays = {f.name: readonly_array(a[ix]) for f in fields(x)
               if isinstance(a := getattr(x, f.name), np.ndarray)}
-    return replace(x, region_ids=tuple(x.region_ids[j] for j in axes), **arrays), np.argsort(axes)
+    work = replace(x, mutation_ids=tuple(x.mutation_ids[i] for i in rows),
+                   region_ids=tuple(x.region_ids[j] for j in axes), **arrays)
+    return work, axes
 
 
 def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=None):
@@ -106,14 +110,20 @@ def run_workflow(input_path, outdir, config=FitConfig(), *, progress_callback=No
     limits = nullcontext() if config.cpu_threads is None else threadpool_limits(config.cpu_threads, user_api="blas")
     with limits:
         cap = ensure_selectable(len(x.mutation_ids), config.max_clusters, progress_callback)
-        work, inverse = _working_fit(x)
-        geometry = dts_path(work.raw_ccf, work.informative, cap)
+        work, axes = _working_fit(x)
+        # Geometry uses only CCFs and masks. Map its seeds into likelihood
+        # coordinates, leaving the published partition in public order.
+        geometry = dts_path(x.raw_ccf, x.informative, cap)
+
+        def free_seed(k):
+            seed = geometry.free_seed(k)
+            return None if seed is None else seed[:, axes]
+
         with ClonalModel(work, device=config.device) as model:
-            order = select_order(model, cap, geometry.free_seed, progress_callback)
+            order = select_order(model, cap, free_seed, progress_callback)
         try:
             part = geometry.partition(order.k)
-            validate_projection(work.raw_ccf, work.informative, part)
-            part = part.restore_regions(inverse)
+            validate_projection(x.raw_ccf, x.informative, part)
         except ProjectionError as error:
             error.summary = dict(selection_status=order.status, selected_k=order.k, bic_curve=order.rows,
                                  projection_status="failed", reason=str(error))

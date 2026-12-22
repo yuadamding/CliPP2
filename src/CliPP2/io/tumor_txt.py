@@ -48,11 +48,13 @@ def _records(path, columns, *, metadata=None, forbidden=(), allow_empty=False):
     """Stream one record per line. Canonical rows update the shared identity metadata."""
     header, seen = None, False
     opener = gzip.open if path.suffix.lower() == ".gz" else open
-    with opener(path, "rt", encoding="utf-8", newline="") as handle:
+    with opener(path, "rt", encoding="utf-8-sig", newline="") as handle:
         for number, raw_line in enumerate(handle, 1):
             line = raw_line.rstrip("\r\n")
             if not line:
                 continue
+            if header is None and "\ufeff" in line:
+                raise TumorTxtError(f"{path}:{number}: a UTF-8 BOM is only allowed once, at file start.")
             if line.startswith("##"):
                 if metadata is None or header is not None:
                     raise TumorTxtError(f"{path}:{number}: metadata must precede the canonical header.")
@@ -204,11 +206,20 @@ def _regions(path: Path) -> tuple[Path, ...]:
     regions = (path,) if direct else children
     if not regions:
         raise TumorTxtError(f"{path}: expected snv.txt, cna.txt and purity.txt, or regional subfolders.")
+    read_sources = {}
     for region in regions:
         missing = [name for name in _FILES if not (region / name).is_file()]
         if missing:
             raise TumorTxtError(f"{region}: missing regional input files: {missing}.")
         _identifier(region.name, name="sample_id")
+        # Follow directory and file aliases. CN and purity files may be shared.
+        snv = region / "snv.txt"
+        info = snv.stat()
+        key = (info.st_dev, info.st_ino) if info.st_ino else snv.resolve(strict=True)
+        if key in read_sources:
+            raise TumorTxtError(f"{path}: regions {read_sources[key]!r} and {region.name!r} "
+                                "refer to the same snv.txt; supply independent regional reads.")
+        read_sources[key] = region.name
     return regions
 
 
@@ -221,7 +232,7 @@ def _integer(value: str, *, name: str, minimum: int = 0) -> int:
 
 
 def _read_region(path, alleles, tumor_id):
-    tokens = (path / "purity.txt").read_text(encoding="utf-8").split()
+    tokens = (path / "purity.txt").read_text(encoding="utf-8-sig").split()
     if len(tokens) != 1:
         raise TumorTxtError(f"{path}/purity.txt must contain exactly one number.")
     purity = _purity(tokens[0], path)

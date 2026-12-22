@@ -403,9 +403,12 @@ def _search(model, cap, free_seed, progress_callback=None):
         if progress_callback is not None:
             progress_callback(dict(operation="bic_order", provisional=True, **row.summary()))
 
-    # One lower-order start, not an automatic merge: qualify it like every other fit.
+    # Challenge the provisional winner at one adjacent order, with the usual gates.
     best = _winner(table)
-    if best is not None and best.score.k >= 3:
+    if best is not None and best.score.k == 2 and cap >= 3:
+        free = np.vstack((best.free_centers, model.pooled_pilots))
+        _attempt(model, table, free, np.full(3, 1./3.))
+    elif best is not None and best.score.k >= 3:
         free, weights = best.free_centers, best.weights
         drop = min(range(len(free)), key=lambda j: (weights[j+1], *free[j]))
         w = np.delete(weights, drop + 1)

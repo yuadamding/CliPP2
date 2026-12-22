@@ -46,19 +46,26 @@ def _inputs(y, mask):
 
 
 def region_order(y, mask, *evidence):
-    """Use only geometry until two aligned columns are exactly identical."""
+    """Order marginal profiles, breaking ties by their joint observation context."""
     if y.shape[1] == 1:
         return np.array([0])
 
-    def key(j):
-        seen = mask[:, j]
-        v = np.where(seen, y[:, j], 0.).astype(">f8")
-        v[v == 0.] = 0.  # Normalize signed zeros.
-        # Most observed first, then descending marginal and aligned profiles.
-        return (int(seen.sum()), np.sort(v[seen]).tobytes(), seen.tobytes(), v.tobytes(),
-                *(a[:, j].astype(">f8").tobytes() for a in evidence))
-
-    return np.array(sorted(range(y.shape[1]), key=key, reverse=True))
+    values = np.where(mask, y, 0.).astype(">f8")
+    values[values == 0.] = 0.  # Normalize signed zeros.
+    keys = [(int(m.sum()), np.sort(v[m]).tobytes()) for v, m in zip(values.T, mask.T)]
+    if len(set(keys)) < len(keys):
+        # Read the most concordant profiles first. Sort within each profile
+        # by the candidate region, never by the mutation's name.
+        profiles = np.sort(np.where(mask, values, -1.), axis=1)
+        contrast = profiles[:, -1] - profiles[:, 0]
+        for j, (v, m) in enumerate(zip(values.T, mask.T)):
+            extra = [a[:, j] for a in evidence]
+            rows = np.lexsort((*reversed(extra), v, m, *profiles.T[::-1], contrast))
+            keys[j] += (m[rows].tobytes(), v[rows].tobytes(),
+                        *(a[rows].astype(">f8").tobytes() for a in extra))
+    # Stable input region order resolves any remaining symmetry. Never use
+    # the original row sequence: the loader sorts it by mutation ID.
+    return np.array(sorted(range(len(keys)), key=keys.__getitem__, reverse=True))
 
 
 def _columns(a, axes):
@@ -361,7 +368,12 @@ def dts_path(y, mask, capacity):
             except ProjectionError as error:
                 info["failed_starts"][j] = str(error)
                 continue
-            if best is None or (part.sse, len(part.centers)) < (best.sse, len(best.centers)):
+            # On an exact two-center tie, prefer the pooled start if it keeps
+            # crossed, exchangeable profiles together without increasing loss.
+            pooled_tie = (not scalar and k == 2 and j == starts_joint and best is not None
+                          and part.sse == best.sse and len(part.centers) == len(best.centers)
+                          and part.counts[0] == 0 and np.ptp(part.centers[1]) == 0.)
+            if best is None or pooled_tie or (part.sse, len(part.centers)) < (best.sse, len(best.centers)):
                 best = part
         if best is None:
             path.failures[k] = f"No converged DTS projection at K={k}"
